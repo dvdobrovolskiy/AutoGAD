@@ -7,7 +7,11 @@ Some demos https://dobrovolskiy.com/autogad
 Works with files (import some, amend, export result). Ask questions about the active drawing, run engineering
 calculations, and (with confirmation) modify the drawing — all from a docked chat palette. Now served with local MCP server. Open AutoCAD, make sure AutoGAD loaded and local MCP server started (settings), ask your favorite AI agent to connect to use and it will use AutoCAD as a tool in your research.  
 Backed by the Claude API (`claude-opus-5` by default) — or any OpenAI-compatible API (OpenAI,
-OpenRouter, a local server) — with a tool-use loop over the **live** drawing database. Sister project of [FreeGAD](../FreeGAD) (the same agent inside FreeCAD).
+OpenRouter, a local server) — with a tool-use loop over the **live** drawing database.
+
+**Other plugins in the GAD family**
+
+[FreeGAD for FreeCAD](https://github.com/dvdobrovolskiy/FreeGAD) · [ArchiGAD for Archicad](https://github.com/dvdobrovolskiy/ArchiGAD) · [KiGAD for KiCad](https://github.com/dvdobrovolskiy/KiGAD) · [RevitGAD for Revit](https://github.com/dvdobrovolskiy/RevitGAD)
 
 What AI can do inside AutoCAD:
 

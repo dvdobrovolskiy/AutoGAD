@@ -55,7 +55,7 @@ Source: "LICENSE";                 DestDir: "{app}\bin"; Flags: ignoreversion
 Type: filesandordirs; Name: "{app}\bin"
 
 [Messages]
-FinishedLabel=AutoGAD has been installed.%n%nStart AutoCAD: an AutoGAD tab appears on the ribbon, and AUTOGAD opens the chat palette. You can change the API key any time via AutoGAD > API key (command AUTOGADKEY).
+FinishedLabel=AutoGAD has been installed.%n%nStart AutoCAD: an AutoGAD tab appears on the ribbon, and AUTOGAD opens the chat palette. You can change the API key any time via AutoGAD > Settings (command AUTOGADSET).
 
 [Code]
 const
@@ -180,25 +180,21 @@ begin
   ProviderPage.Values[0] := True;
 
   KeyPage := CreateInputQueryPage(ProviderPage.ID,
-    'API key', 'Optional - you can also set it later inside AutoCAD (AUTOGADKEY)',
+    'API key', 'Optional - you can also set it later inside AutoCAD (AutoGAD > Settings)',
     'Paste your API key. Leave empty to skip. It is stored encrypted for your Windows account in ' +
     '%APPDATA%\AutoGAD\config.json. The base URL is used only for OpenAI-compatible providers ' +
-    '(OpenAI: https://api.openai.com/v1, OpenRouter: https://openrouter.ai/api/v1).');
+    '(OpenAI: https://api.openai.com/v1, OpenRouter: https://openrouter.ai/api/v1); ' +
+    'setting your own URL selects the OpenAI-compatible provider.');
   KeyPage.Add('API key:', True);
-  KeyPage.Add('Base URL (OpenAI-compatible only):', False);
+  KeyPage.Add('Base URL (OpenAI-compatible only, leave as is for Anthropic):', False);
   KeyPage.Values[1] := 'https://api.openai.com/v1';
-end;
-
-procedure CurPageChanged(CurPageID: Integer);
-begin
-  if CurPageID = KeyPage.ID then
-    KeyPage.Edits[1].Enabled := ProviderPage.Values[1];
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Key: String;
   Provider: String;
+  Url: String;
   N: Integer;
 begin
   if CurStep <> ssPostInstall then exit;
@@ -212,6 +208,11 @@ begin
   Key := Trim(KeyPage.Values[0]);
   if Key = '' then exit;
   if ProviderPage.Values[1] then Provider := 'openai' else Provider := 'anthropic';
+  { A custom base URL with a non-Anthropic key (those start with sk-ant-) can only mean OpenAI-compatible. }
+  Url := Lowercase(Trim(KeyPage.Values[1]));
+  if (Url <> '') and (Pos('https://api.openai.com/v1', Url) <> 1) and (Pos('anthropic.com', Url) = 0) and
+     (Pos('sk-ant-', Key) <> 1) then
+    Provider := 'openai';
   ForceDirectories(ExpandConstant('{userappdata}\AutoGAD'));
   { The plugin reads this file on first load, stores the key DPAPI-encrypted in config.json and deletes it. }
   SaveStringToFile(ExpandConstant('{userappdata}\AutoGAD\apikey.pending'),

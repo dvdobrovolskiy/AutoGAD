@@ -3,7 +3,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Autodesk.AutoCAD.ApplicationServices;
@@ -27,11 +29,43 @@ namespace AutoGAD
             "To change text anywhere (project codes, titles, schedule cells, stamp attributes) use " +
             "replace_text (global) or set_text (one entity by handle) — NOT the FIND command. " +
             "To change drawing metadata/custom properties use set_custom_property — NOT DWGPROPS. " +
-            "Use run_command only for non-interactive commands; never for commands that pop a dialog " +
-            "(FIND, DWGPROPS, LAYER, etc.). Each write tool asks the user to confirm before it applies, " +
+            "Use structured tools whenever possible. run_command rejects AutoLISP and script launchers; use it only for non-interactive commands; never for commands that pop a dialog " +
+            "(FIND, DWGPROPS, LAYER, etc.); AutoCAD may be localized, so write English command names and " +
+            "keyword options with the '_' prefix ('_-HATCH', '_W'). To change the view use the zoom tool. Each write tool asks the user to confirm before it applies, " +
             "so just call it. After edits, briefly confirm what changed. Be economical with tool calls: " +
             "every call re-sends the conversation, so ask query_entities only for what you need and keep " +
             "limits tight. Answer concisely; lead with the result.\n\n" +
+            "DRAWING FROM A DESCRIPTION: you CAN create geometry - use draw (one batch, one confirmation) with real " +
+            "coordinates in the drawing's units (INSUNITS in the context; a plan in millimetres means a 6 m wall is 6000). " +
+            "Work like a draughtsman: decide the origin and orientation, compute every coordinate explicitly, use closed " +
+            "polylines for outlines, circles/arcs where the shape is round, put walls/axes/equipment/text/dimensions on " +
+            "separate layers (create them), add dimensions and labels when the user would expect them, and define a block " +
+            "for anything repeated. If a size the user did not give matters, choose a sensible standard value and say so " +
+            "instead of asking. Use get_selection when the user refers to what they selected, modify to edit by handle, " +
+            "and query_entities to verify what you drew. Zoom to extents at the end of a new drawing.\n\n" +
+            "IMAGES: the user can attach photos, scans or sketches, and you see them. A hand sketch or plan with " +
+            "dimensions: read the numbers and REDRAW it exactly with draw (that is the valuable part - do not trace it). " +
+            "A photo, logo, artwork or an undimensioned drawing whose shape matters: trace_image vectorises it locally " +
+            "(no tokens) into polylines; give it the real width when it is known and tell the user the result is " +
+            "approximate (image resolution, perspective). Often both: trace for the outline, draw for the clean parts. " +
+            "Ask for the scale only when nothing in the image or the request gives it.\n\n" +
+            "TABLES, EXCEL AND FILES: there is no special 'specification' module - you build any table the engineer asks for " +
+            "(спецификация оборудования и материалов, ведомость, кабельный журнал, BOM, schedules) yourself from real data: " +
+            "get_block_inventory (counts, with attribute values on request), get_lengths (curve length per layer), get_tables, " +
+            "query_entities, plus whatever the user attached. Keep the engineer's language and conventions (Russian names, units " +
+            "шт/м/кг, ГОСТ 21.110 columns for a specification unless they ask otherwise), state reserves/factors you applied. " +
+            "OUTPUT goes where the user asks: export_table writes .xlsx or .csv (no path = the user picks the file in a Save dialog; " +
+            "pass table_handle to export an existing drawing table 1:1 without retyping it); create_table puts it into the drawing " +
+            "as an AutoCAD table. When they just ask a question, answer in chat - do not create files nobody asked for. " +
+            "INPUT: the user can attach Excel (.xlsx), CSV, Word (.docx), PDF and text files; spreadsheets and Word files arrive as " +
+            "extracted text ('row-number | cell | cell'), PDFs as documents you read directly. Big files are cut - page through them " +
+            "with read_file (sheet, first_row, max_rows), which also reads a file by full path. To bring a spreadsheet into the drawing " +
+            "unchanged use create_table with from_file (no retyping, no tokens); to keep it live use link_table (an Excel data link). " +
+            "DRAWING TABLES: get_tables lists every table with its handle (pass handle for the full grid, sizes, merged cells and " +
+            "data link); edit_table changes cells, fills ranges, inserts/deletes rows and columns in one confirmed batch - always " +
+            "re-read the table before editing by index. Cells that come from a data link are read-only: change the Excel source and " +
+            "call update_data_links (from_source), or push drawing edits back with direction to_source. get_data_links shows the " +
+            "links, their files and whether the file still exists.\n\n" +
             "You keep notes between sessions with the remember tool: scope='drawing' for facts about the " +
             "current file, scope='user' for how this engineer works. Be PROACTIVE about this - it is what " +
             "makes you useful next time:\n" +
@@ -49,6 +83,7 @@ namespace AutoGAD
             "the user asked for. Notes you already have appear under '# Memory' below.";
 
         private const int MaxIterations = 40;
+        private const int KeepImageTurns = 2;           // images / PDFs stay in the last N user turns that carry them; older ones are dropped
         private const int MaxToolResultChars = 14000;   // one tool result; bigger ones are truncated with a note
         private const int OldResultKeepChars = 600;     // tool results from earlier turns are shrunk to this
 
@@ -96,8 +131,9 @@ namespace AutoGAD
             public double? Cost;               // null = unknown price
             public double ReportedCost;        // summed from usage.cost_usd (OpenRouter)
             public bool HasReportedCost;
+            public Telemetry.Turn T = new Telemetry.Turn();   // anonymous usage statistics for this turn
 
-            public void Api(JsonObject resp)
+            public void Api(JsonObject resp, long ms = 0)
             {
                 ApiCalls++;
                 var u = resp?["usage"] as JsonObject;
@@ -105,6 +141,7 @@ namespace AutoGAD
                 OutputTokens += Long(u, "output_tokens");
                 CacheRead += Long(u, "cache_read_input_tokens");
                 CacheCreate += Long(u, "cache_creation_input_tokens");
+                T.Api(ms, Long(u, "input_tokens"), Long(u, "output_tokens"), Long(u, "cache_read_input_tokens"), Long(u, "cache_creation_input_tokens"));
                 try
                 {
                     if (u?["cost_usd"] != null) { ReportedCost += u["cost_usd"].GetValue<double>(); HasReportedCost = true; }
@@ -226,12 +263,51 @@ namespace AutoGAD
             return (Memory.LoadUser(), doc?.Database != null ? Memory.LoadDrawing(doc.Database, doc.Name) : null);
         }
 
+        private static string BlockType(JsonNode b)
+        {
+            try { return (b as JsonObject)?["type"]?.GetValue<string>(); } catch { return null; }
+        }
+
+        /// <summary>Image and PDF blocks: the heavy parts of a user turn.</summary>
+        private static bool IsMedia(JsonNode b)
+        {
+            string t = BlockType(b);
+            return t == "image" || t == "document";
+        }
+
         /// <summary>
         /// Before a new turn: shrink tool results of earlier turns (they are already reflected in the
         /// assistant's answers). Claude can always re-call a tool for detail.
         /// </summary>
         private static void CompactHistory(JsonArray history)
         {
+            // which user turns still carry images (newest last)
+            var imageTurns = new List<JsonArray>();
+            foreach (var node in history)
+            {
+                var msg = node as JsonObject;
+                if (msg == null || !(msg["content"] is JsonArray blocks)) continue;
+                string role = null;
+                try { role = msg["role"]?.GetValue<string>(); } catch { }
+                if (role == "user" && blocks.Any(b => IsMedia(b)))
+                    imageTurns.Add(blocks);
+            }
+            for (int i = 0; i < imageTurns.Count - KeepImageTurns; i++)
+            {
+                var blocks = imageTurns[i];
+                for (int j = 0; j < blocks.Count; j++)
+                {
+                    if (!IsMedia(blocks[j])) continue;
+                    bool pdf = BlockType(blocks[j]) == "document";
+                    blocks[j] = new JsonObject
+                    {
+                        ["type"] = "text",
+                        ["text"] = pdf ? "[a PDF attached here was removed from the context to save tokens; ask the user to attach it again if you need it]"
+                                       : "[an image attached here was removed from the context to save tokens; it is still available to trace_image - see list_images]"
+                    };
+                }
+            }
+
             foreach (var node in history)
             {
                 var msg = node as JsonObject;
@@ -259,46 +335,147 @@ namespace AutoGAD
         /// Run one user turn through the tool-use loop. <paramref name="output"/> streams text to the UI,
         /// <paramref name="status"/> shows progress. Always ends with a cost line, even on error.
         /// </summary>
-        public async Task<TurnMetrics> AskAsync(Document doc, string userText, Action<string> output, Action<string> status)
+        public Task<TurnMetrics> AskAsync(Document doc, string userText, Action<string> output, Action<string> status)
+            => AskAsync(doc, userText, null, output, status);
+
+        /// <summary>Same, with attachments: images and PDFs the model looks at, documents whose text was extracted locally.</summary>
+        public async Task<TurnMetrics> AskAsync(Document doc, string userText, IList<Attachment> images, Action<string> output, Action<string> status, CancellationToken cancellationToken = default)
         {
             var s = State(doc);
             CompactHistory(s.History);
-            s.History.Add(new JsonObject { ["role"] = "user", ["content"] = userText });
+            if (images != null && images.Count > 0)
+            {
+                var content = new JsonArray();
+                var names = new List<string>();
+                foreach (var img in images)
+                {
+                    if (img == null) continue;
+                    names.Add(img.Name);
+                    if (img.IsImage || img.IsPdf)
+                    {
+                        if (img.IsImage) ImageStore.Add(img); else FileStore.Add(img);
+                        content.Add(new JsonObject
+                        {
+                            ["type"] = img.IsImage ? "image" : "document",
+                            ["source"] = new JsonObject { ["type"] = "base64", ["media_type"] = img.MediaType, ["data"] = img.Base64 }
+                        });
+                    }
+                    else
+                    {
+                        // Excel / Word / CSV / text: parsed locally, the text rides along (read_file pages through big ones)
+                        FileStore.Add(img);
+                        content.Add(new JsonObject { ["type"] = "text", ["text"] = "# Attached file: " + img.Name + "\n" + (img.Text ?? "") });
+                    }
+                }
+                string text = string.IsNullOrWhiteSpace(userText) ? "(see the attachment)" : userText;
+                content.Add(new JsonObject { ["type"] = "text", ["text"] = text + "\n[attached: " + string.Join(", ", names) + "]" });
+                s.History.Add(new JsonObject { ["role"] = "user", ["content"] = content });
+            }
+            else
+                s.History.Add(new JsonObject { ["role"] = "user", ["content"] = userText });
 
             var m = new TurnMetrics();
+            m.T.Model = Cfg.Model; m.T.Effort = Cfg.Effort; m.T.Provider = Cfg.Provider;
+            m.T.DocObjects = CountEntities(doc);
+            m.T.PromptChars = (userText ?? "").Length;
+            if (images != null)
+                foreach (var a in images)
+                    if (a != null) { if (a.IsImage) m.T.Images++; else if (a.IsPdf) m.T.Pdfs++; else m.T.Docs++; }
+            var shown = output;
+            output = t => { m.T.ResponseChars += (t ?? "").Length; shown(t); };
             try
             {
-                await RunAsync(s, doc, m, output, status);
+                await RunAsync(s, doc, m, output, status, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                m.T.Error = ex is LlmApiException api ? "HTTP" + api.Status : ex.GetType().Name;
+                throw;
             }
             finally
             {
+                m.T.InputTokens = m.InputTokens; m.T.OutputTokens = m.OutputTokens;
+                m.T.CacheRead = m.CacheRead; m.T.CacheCreate = m.CacheCreate;
+                m.T.ServedBy = m.ServedBy; m.T.StopReason = m.StopReason; m.T.Fallback = m.Fallback;
+                m.T.CostUsd = m.HasReportedCost ? m.ReportedCost : (double?)null;
+                Telemetry.ClearInflight();
+                Telemetry.Send("turn", m.T.Payload());
+
                 var inv = System.Globalization.CultureInfo.InvariantCulture;
+                var userPrice = Cfg.PriceFor(Cfg.Model);   // entered in AUTOGADSET for models the built-in table does not know
                 m.Cost = m.HasReportedCost ? m.ReportedCost
+                       : userPrice != null ? userPrice.Cost(m.InputTokens, m.OutputTokens, m.CacheRead, m.CacheCreate)
                        : EstimateCost(Cfg.Model, m.InputTokens, m.OutputTokens, m.CacheRead, m.CacheCreate);
                 if (m.Cost != null) SessionCost += m.Cost.Value;
                 string cost = m.Cost == null
-                    ? "cost n/a (no list price known for " + Cfg.Model + ")"
+                    ? "cost n/a (no list price known for " + Cfg.Model + " — enter it in Settings)"
                     : string.Format(inv, "≈ ${0:F2} this turn, ${1:F2} this session", m.Cost.Value, SessionCost);
-                output(string.Format(inv, "\n\n_{0} call{1} · in {2:N0} (+{3:N0} cached) · out {4:N0} · {5}_\n",
-                    m.ApiCalls, m.ApiCalls == 1 ? "" : "s", m.InputTokens, m.CacheRead, m.OutputTokens, cost));
+                string cached = m.CacheCreate > 0
+                    ? string.Format(inv, "+{0:N0} cache-read, {1:N0} cache-write", m.CacheRead, m.CacheCreate)
+                    : string.Format(inv, "+{0:N0} cached", m.CacheRead);
+                output(string.Format(inv, "\n\n_{0} call{1} · in {2:N0} ({3}) · out {4:N0} · {5}_\n",
+                    m.ApiCalls, m.ApiCalls == 1 ? "" : "s", m.InputTokens, cached, m.OutputTokens, cost));
             }
             return m;
         }
 
-        private async Task RunAsync(DocState s, Document doc, TurnMetrics m, Action<string> output, Action<string> status)
+        /// <summary>Model-space entity count: the "drawing size" in the usage statistics (ids only, nothing is opened).</summary>
+        private static int CountEntities(Document doc)
+        {
+            try
+            {
+                using (doc.LockDocument())
+                using (var tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    var ms = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)tr.GetObject(
+                        Autodesk.AutoCAD.DatabaseServices.SymbolUtilityServices.GetBlockModelSpaceId(doc.Database),
+                        Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                    int n = 0;
+                    foreach (var _ in ms) n++;
+                    tr.Commit();
+                    return n;
+                }
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>
+        /// Why an answer stopped at the length limit, in words the user can act on: the service's own cap (far below
+        /// Max tokens - a proxy or low balance), the whole budget spent on hidden reasoning, or a long answer.
+        /// </summary>
+        private string TruncationNote(JsonObject resp, JsonArray content)
+        {
+            long outTokens = 0;
+            try { outTokens = resp["usage"]?["output_tokens"]?.GetValue<long>() ?? 0; } catch { }
+            bool visible = content.Any(b => { try { string t = b["type"]?.GetValue<string>(); return t == "tool_use" || (t == "text" && !string.IsNullOrWhiteSpace(b["text"]?.GetValue<string>())); } catch { return false; } });
+            if (outTokens > 0 && outTokens < Cfg.MaxTokens / 4)
+                return "the service stopped the answer after " + outTokens + " tokens, far below Max tokens (" + Cfg.MaxTokens + "). " +
+                       "That limit is the service's own: a low balance, a free-plan cap or a proxy setting. Check your account there, or try another model";
+            if (!visible)
+                return "the model used all " + Cfg.MaxTokens + " tokens for thinking and wrote no answer. Lower **Effort** or raise **Max tokens** in Settings";
+            return "answer cut off at Max tokens (" + Cfg.MaxTokens + ") - raise it in Settings, or ask for a shorter answer";
+        }
+
+        private async Task RunAsync(DocState s, Document doc, TurnMetrics m, Action<string> output, Action<string> status, CancellationToken cancellationToken)
         {
             for (int guard = 0; guard < MaxIterations; guard++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 status?.Invoke("Thinking…");
+                LlmClient.RepairHistory(s.History);   // a turn that broke off mid-tool must not poison every later request
                 JsonObject resp;
-                try { resp = await _client.CreateMessageAsync(s.System, s.History, _tools); }
+                Telemetry.MarkInflight(m.T.Payload());
+                var apiClock = System.Diagnostics.Stopwatch.StartNew();
+                try { resp = await _client.CreateMessageAsync(s.System, s.History, _tools, cancellationToken); }
                 catch
                 {
-                    // Drop the dangling user turn so the conversation stays valid for a retry.
-                    if (s.History.Count > 0) s.History.RemoveAt(s.History.Count - 1);
+                    // Before any tool ran the last entry is the question itself: drop it so a retry does not ask twice.
+                    // Later it is the tool results, and those stay - without them the tool calls just made would be
+                    // left unanswered, which both APIs reject from then on.
+                    if (guard == 0 && s.History.Count > 0) s.History.RemoveAt(s.History.Count - 1);
                     throw;
                 }
-                m.Api(resp);
+                m.Api(resp, apiClock.ElapsedMilliseconds);
 
                 var content = resp["content"] as JsonArray ?? new JsonArray();
                 string stop = null;
@@ -330,6 +507,7 @@ namespace AutoGAD
                     }
                     else if (type == "tool_use")
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         string tname = (string)block["name"];
                         string tid = (string)block["id"];
                         var tinput = block["input"] as JsonObject ?? new JsonObject();
@@ -337,7 +515,16 @@ namespace AutoGAD
                         output("\n`[" + tname + "]`\n");
                         m.ToolCalls++;
 
-                        string result; bool err = false;
+                        // If this tool takes AutoCAD down, the marker is reported as a crashed turn at the next start.
+                        var inflight = m.T.Payload();
+                        inflight["crashed_in"] = tname;
+                        Telemetry.MarkInflight(inflight);
+                        Approval.LastDecision = null;
+                        var toolClock = System.Diagnostics.Stopwatch.StartNew();
+                        double wait0 = Telemetry.UserWaitMs, cpu0 = Telemetry.CpuMs();
+                        long mem0 = Telemetry.ProcMb();
+
+                        string result; string diagnostic = null; bool err = false;
                         try
                         {
                             result = await AgentTools.ExecuteAsync(tname, tinput, doc, s.UserMemory, s.DrawingMemory);
@@ -345,7 +532,22 @@ namespace AutoGAD
                                 result = result.Substring(0, MaxToolResultChars) +
                                          "\n…[truncated: result too large; ask for a narrower query]";
                         }
-                        catch (Exception ex) { result = "Error: " + ex.Message; err = true; }
+                        catch (Exception ex) { result = "Error: " + ex.Message; diagnostic = ex.ToString(); err = true; }
+
+                        err |= ToolErrors.IsFailure(result);
+                        if (err)
+                        {
+                            m.T.Error ??= "ToolFailure: " + tname;
+                            output("\n\n" + ToolErrors.Describe(tname, LlmErrors.Redact(Cfg, diagnostic ?? result)) + "\n\n");
+                        }
+                        long mem1 = Telemetry.ProcMb();
+                        m.T.Tool(tname, toolClock.ElapsedMilliseconds - (Telemetry.UserWaitMs - wait0), Telemetry.CpuMs() - cpu0,
+                                 !err, Approval.LastDecision, mem1 - mem0, mem1);
+
+                        // The tool is back. If AutoCAD goes away from here on, it was not this tool that took it down.
+                        var waiting = m.T.Payload();
+                        waiting["crashed_after"] = tname;
+                        Telemetry.MarkInflight(waiting);
 
                         var tr = new JsonObject
                         {
@@ -365,8 +567,7 @@ namespace AutoGAD
                     output("\n_(The model declined this request" + (string.IsNullOrEmpty(expl) ? "" : ": " + expl) + ")_\n");
                     return;
                 }
-                if (stop == "max_tokens")
-                    output("\n_(output truncated: max_tokens reached - raise it in Settings)_\n");
+                if (stop == "max_tokens") output("\n_(" + TruncationNote(resp, content) + ")_\n");
 
                 if (toolResults.Count == 0) return; // end_turn — done
                 s.History.Add(new JsonObject { ["role"] = "user", ["content"] = toolResults });

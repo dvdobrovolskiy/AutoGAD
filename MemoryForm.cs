@@ -90,7 +90,7 @@ namespace AutoGAD
             var hint = new Label
             {
                 Dock = DockStyle.Top,
-                Height = 40,
+                Height = 58,
                 Padding = new Padding(8, 6, 8, 0),
                 ForeColor = Color.Silver,
                 Text = "Notes Claude saved with the remember tool. They are injected into every conversation. " +
@@ -105,11 +105,13 @@ namespace AutoGAD
             CancelButton = close;
 
             Refresh_();
+            Dpi.Apply(this);
         }
 
         private static Button Btn(string text, int width) => new Button
         {
-            Text = text, Width = width, Height = 30, Margin = new Padding(0, 0, 6, 0),
+            Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(width, 30),
+            Padding = new Padding(6, 0, 6, 0), Margin = new Padding(0, 0, 6, 0),
             FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(60, 60, 63), ForeColor = Color.White
         };
 

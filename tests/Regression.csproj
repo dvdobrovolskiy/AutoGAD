@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><UseWPF>true</UseWPF><PlatformTarget>x64</PlatformTarget><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../AutoGAD.csproj"/><Compile Include="../ToolErrors.cs" Link="ToolErrors.cs"/><Compile Include="../CommandPolicy.cs" Link="CommandPolicy.cs"/><Compile Include="../McpDispatch.cs" Link="McpDispatch.cs"/></ItemGroup>
+</Project>

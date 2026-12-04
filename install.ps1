@@ -100,7 +100,7 @@ function Write-Config($cfg) {
     $defaults = [ordered]@{
         provider = 'anthropic'; apiKeyEnc = ''; model = 'claude-opus-5'
         openaiApiKeyEnc = ''; openaiModel = 'gpt-5'; openaiBaseUrl = 'https://api.openai.com/v1'
-        maxTokens = 16000; effort = 'high'; fallbacks = $true; autoApprove = $false
+        maxTokens = 16000; effort = 'high'; fallbacks = $true; autoApprove = $false; telemetry = $true
     }
     foreach ($k in $defaults.Keys) { if (-not $cfg.ContainsKey($k)) { $cfg[$k] = $defaults[$k] } }
     $cfg.Remove('apiKey')      # never leave a plain-text key behind
@@ -165,6 +165,12 @@ function Test-ApiKey([string]$key, [string]$provider, [string]$baseUrl) {
 }
 
 function Set-ApiKeyInteractive {
+    # The Anthropic endpoint is fixed, so an explicit -BaseUrl can only mean the OpenAI-compatible provider.
+    if ($script:BaseUrl -and $script:BaseUrl -notmatch 'anthropic\.com' -and $script:Provider -ne 'openai' -and
+        -not ($ApiKey -and $ApiKey.StartsWith('sk-ant-'))) {
+        if ($script:Provider) { Write-Info "-BaseUrl is set, so the key is treated as OpenAI-compatible (not $($script:Provider))." }
+        $script:Provider = 'openai'
+    }
     if (-not $script:Provider) {
         $cur = Get-ActiveProvider
         $ans = Read-Host "Provider - [A]nthropic (Claude) or [O]penAI-compatible (OpenAI, OpenRouter, ...) [current: $cur]"
@@ -198,7 +204,7 @@ function Set-ApiKeyInteractive {
                 Write-Config $cfg
                 return
             }
-            Write-Warning "No key entered. AutoGAD will ask for one the first time you use the palette (or run AUTOGADKEY)."
+            Write-Warning "No key entered. AutoGAD will open Settings the first time you use the palette (or run AUTOGADSET)."
             return
         }
     }
@@ -393,7 +399,7 @@ if ($registered -eq 0) {
 
 Write-Step 'API key'
 if ($SkipKey) {
-    Write-Info 'Skipped (-SkipKey). AutoGAD will ask on first use, or run AUTOGADKEY in AutoCAD.'
+    Write-Info 'Skipped (-SkipKey). AutoGAD will open Settings on first use, or run AUTOGADSET in AutoCAD.'
 } elseif ($RemoveKey) {
     Remove-ApiKey $Provider
 } else {
@@ -404,7 +410,8 @@ Write-Host @"
 
 Done. Restart AutoCAD, then:
   AUTOGAD      show the chat palette (also: the AutoGAD ribbon tab)
-  AUTOGADKEY   set / replace / remove the API key (Anthropic or OpenAI-compatible)
+  AUTOGADTRACE image -> polylines (local tracer) or send the image to the AI
+  AUTOGADSET   settings, including the API key (Anthropic or OpenAI-compatible); AUTOGADKEY opens the same dialog
   AUTOGADSET   model, effort, max tokens, auto-approve
   AUTOGADMEM   what AutoGAD remembers; AUTOGADRESET starts a new conversation
   GADEXPORT    export the drawing to JSON

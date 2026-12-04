@@ -4,8 +4,10 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Net;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -54,14 +56,19 @@ namespace AutoGAD
         private readonly WebBrowser _web;
         private readonly TextBox _input;
         private readonly Button _send;
+        private CancellationTokenSource _turnCancellation;
         private readonly Label _docLabel;
         private readonly Label _status;
         private readonly CheckBox _auto;
         private readonly Button _effortBtn;
         private readonly ContextMenuStrip _effortMenu;
+        private readonly Button _attach;
+        private readonly FlowLayoutPanel _attachPanel;
+        private readonly List<Attachment> _pending = new List<Attachment>();          // images / documents waiting to go with the next prompt
+        private readonly Dictionary<int, string> _thumbs = new Dictionary<int, string>();   // transcript index → thumbnail html
 
         private Agent _agent;
-        private bool _busy, _docReady, _syncing;
+        private bool _busy, _docReady, _syncing, _telemetryNoticed;
         private readonly List<(string role, string text)> _transcript = new List<(string, string)>();
         private string _current;          // assistant text being streamed, null when idle
         private History _history;         // transcript store for the drawing the panel currently shows
@@ -133,8 +140,8 @@ namespace AutoGAD
             bar.Controls.Add(_effortBtn);
             foreach (var (label, tip, fn) in new (string, string, Action)[]
             {
-                ("Key", "Set / change the Anthropic API key", OnKey),
-                ("Settings", "Model, effort, tokens, auto-approve", OnSettings),
+                ("Trace", "Image → drawing: trace a photo or sketch into polylines, or send it to the AI", () => TraceForm.Open()),
+                ("Settings", "Provider, API key, model, effort, tokens, auto-approve", OnSettings),
                 ("Memory", "View / edit what AutoGAD remembers", OnMemory),
                 ("Reset", "Start a new conversation for this drawing", OnReset),
             })
@@ -162,6 +169,18 @@ namespace AutoGAD
                 try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Url.ToString()) { UseShellExecute = true }); } catch { }
             };
             _web.DocumentText = Skeleton;
+            // Browser shortcuts stay off (F5 / Backspace would wipe the transcript), so copy is wired by hand:
+            // Ctrl+C / Ctrl+Insert / Ctrl+A plus a right-click menu.
+            _web.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Control && (e.KeyCode == Keys.C || e.KeyCode == Keys.Insert)) CopySelection();
+                else if (e.Control && e.KeyCode == Keys.A) { try { _web.Document?.ExecCommand("SelectAll", false, null); } catch { } }
+            };
+            var webMenu = new ContextMenuStrip();
+            webMenu.Items.Add("Copy", null, (s, e) => CopySelection());
+            webMenu.Items.Add("Copy all", null, (s, e) => CopyAll());
+            webMenu.Items.Add("Select all", null, (s, e) => { try { _web.Document?.ExecCommand("SelectAll", false, null); } catch { } });
+            _web.ContextMenuStrip = webMenu;
 
             // ---- input (1 px border drawn by the wrapping panel)
             _input = new TextBox
@@ -175,6 +194,9 @@ namespace AutoGAD
                 PlaceholderText = "Ask about the drawing or tell AutoGAD what to change…  (Enter to send, Shift+Enter = newline)"
             };
             _input.KeyDown += OnInputKeyDown;
+            _input.AllowDrop = true;
+            _input.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(DataFormats.Bitmap)) e.Effect = DragDropEffects.Copy; };
+            _input.DragDrop += OnDrop;
             var inputBorder = new Panel { Dock = DockStyle.Fill, BackColor = Border, Padding = new Padding(1) };
             var inputInner = new Panel { Dock = DockStyle.Fill, BackColor = InputBg, Padding = new Padding(4, 3, 4, 3) };
             inputInner.Controls.Add(_input);
@@ -198,13 +220,31 @@ namespace AutoGAD
             };
             _send.FlatAppearance.BorderSize = 0;
             _send.FlatAppearance.MouseOverBackColor = AccentHover;
-            _send.Click += async (s, e) => await Run();
+            _send.Click += async (s, e) => { if (_busy) { _turnCancellation?.Cancel(); SetStatus("Stopping after the current CAD operation…"); } else await Run(); };
+            _attach = new Button
+            {
+                Text = "📎", Dock = DockStyle.Right, Width = 34, FlatStyle = FlatStyle.Flat,
+                BackColor = BtnBg, ForeColor = Fg, UseVisualStyleBackColor = false, Font = new Font("Segoe UI Emoji", 10f)
+            };
+            _attach.FlatAppearance.BorderSize = 0;
+            _attach.FlatAppearance.MouseOverBackColor = BtnHover;
+            Tip(_attach, "Attach an image (photo, sketch, scan) or a document (Excel, CSV, Word, PDF, text) for the AI - or paste with Ctrl+V, or drop files on the input");
+            _attach.Click += (s, e) => OnAttach();
             var sendRow = new Panel { Dock = DockStyle.Bottom, Height = 34, Padding = new Padding(6, 3, 6, 6), BackColor = BarBg };
             sendRow.Controls.Add(_status);
+            sendRow.Controls.Add(_attach);
             sendRow.Controls.Add(_send);
+
+            // ---- pending attachments (chips above the input; hidden when empty)
+            _attachPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true, Padding = new Padding(6, 2, 6, 0), BackColor = BarBg, Visible = false
+            };
 
             Controls.Add(_web);
             Controls.Add(bar);
+            Controls.Add(_attachPanel);
             Controls.Add(inputPanel);
             Controls.Add(sendRow);
 
@@ -304,7 +344,17 @@ namespace AutoGAD
             finally { _syncing = false; }
         }
 
-        /// <summary>Re-read config.json (after Settings / AUTOGADKEY) and push it into the running agent.</summary>
+        /// <summary>Send a prompt as if the user typed it, optionally with images (Trace dialog).</summary>
+        public void Submit(string prompt, IList<Attachment> images = null)
+        {
+            if (string.IsNullOrWhiteSpace(prompt) && (images == null || images.Count == 0)) return;
+            if (_busy) { AppendSystem("Still working on the previous request - send it again when that finishes."); return; }
+            if (images != null) foreach (var a in images) AddAttachment(a);
+            _input.Text = prompt ?? "";
+            _ = Run();
+        }
+
+        /// <summary>Re-read config.json (after Settings) and push it into the running agent.</summary>
         public void ReloadSettings()
         {
             var cfg = Config.Load();
@@ -320,12 +370,21 @@ namespace AutoGAD
 
         public void ShowWelcome()
         {
+            if (Telemetry.RecoveryNotice != null) AppendSystem(Telemetry.RecoveryNotice);
             var cfg = _agent?.Cfg ?? Config.Load();
             if (!cfg.HasApiKey)
-                AppendSystem("No " + cfg.ProviderLabel + " API key set. Click **Key** to enter one.");
+                AppendSystem("No " + cfg.ProviderLabel + " API key set. Open **Settings** (AUTOGADSET), paste the key and Save.");
             else
+            {
                 AppendSystem("AutoGAD " + Config.Version + " · " + cfg.ProviderLabel + " · " + cfg.Model + " · effort " + cfg.Effort +
                              ". Ask about the active drawing or tell me what to change.");
+                if (cfg.Telemetry && !_telemetryNoticed)
+                {
+                    _telemetryNoticed = true;
+                    AppendSystem("Anonymous usage statistics (token counts, timings, hangs - never prompts, answers, file names " +
+                                 "or drawing contents) are collected to improve AutoGAD. Turn off in Settings.");
+                }
+            }
         }
 
         public void AppendSystem(string text)
@@ -350,6 +409,7 @@ namespace AutoGAD
             if (_history != null && _history.Key == h.Key && !force) return;
             _history = h;
             _transcript.Clear();
+            _thumbs.Clear();
             foreach (var e in h.Tail()) _transcript.Add((e.Role, e.Text));
             if (_transcript.Count > 0)
                 _transcript.Add(("system", "— earlier conversation restored; " + h.Entries.Count + " lines kept in " + h.Path_ + " —"));
@@ -360,13 +420,105 @@ namespace AutoGAD
         {
             _history?.Clear();
             _transcript.Clear();
+            _thumbs.Clear();
             _current = null;
             Render();
         }
 
+        // ---------------------------------------------------------------- attachments
+
+        private void OnAttach()
+        {
+            using (var dlg = new OpenFileDialog
+            {
+                Filter = DocReader.OpenFilter,
+                Title = "AutoGAD — attach an image or a document", Multiselect = true
+            })
+            {
+                if (dlg.ShowDialog() != DialogResult.OK) return;
+                foreach (var f in dlg.FileNames) AddFile(f);
+            }
+        }
+
+        private void AddFile(string path)
+        {
+            try { AddAttachment(Attachment.FromFile(path)); }
+            catch (Exception ex) { AppendSystem("Could not attach " + System.IO.Path.GetFileName(path) + ": " + ex.Message); }
+        }
+
+        private void AddAttachment(Attachment a)
+        {
+            if (a == null) return;
+            if (_pending.Count >= 6) { AppendSystem("At most 6 attachments per message."); return; }
+            _pending.Add(a);
+            RefreshChips();
+        }
+
+        /// <summary>Ctrl+V with an image on the clipboard, or copied files (images and documents).</summary>
+        private bool PasteFromClipboard()
+        {
+            try
+            {
+                if (Clipboard.ContainsImage())
+                {
+                    using (var img = Clipboard.GetImage())
+                    using (var bmp = new Bitmap(img))
+                        AddAttachment(Attachment.FromBitmap(bmp, "clipboard-" + DateTime.Now.ToString("HHmmss") + ".png"));
+                    return true;
+                }
+                if (Clipboard.ContainsFileDropList())
+                {
+                    bool any = false;
+                    foreach (string f in Clipboard.GetFileDropList()) { AddFile(f); any = true; }
+                    return any;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void OnDrop(object sender, DragEventArgs e)
+        {
+            try
+            {
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                    foreach (string f in (string[])e.Data.GetData(DataFormats.FileDrop)) AddFile(f);
+                else if (e.Data.GetDataPresent(DataFormats.Bitmap) && e.Data.GetData(DataFormats.Bitmap) is Image img)
+                    using (var bmp = new Bitmap(img)) AddAttachment(Attachment.FromBitmap(bmp, "dropped-" + DateTime.Now.ToString("HHmmss") + ".png"));
+            }
+            catch (Exception ex) { AppendSystem("Could not attach: " + ex.Message); }
+        }
+
+        private void RefreshChips()
+        {
+            _attachPanel.SuspendLayout();
+            _attachPanel.Controls.Clear();
+            foreach (var a in _pending)
+            {
+                var chip = ToolButton((a.IsImage ? "🖼 " : "📄 ") + a.Name + "  ×", "Remove this attachment");
+                var att = a;
+                chip.Click += (s, e) => { _pending.Remove(att); RefreshChips(); };
+                _attachPanel.Controls.Add(chip);
+            }
+            _attachPanel.Visible = _pending.Count > 0;
+            _attachPanel.ResumeLayout();
+        }
+
+        private static string ThumbsHtml(IList<Attachment> images)
+        {
+            var sb = new StringBuilder();
+            foreach (var a in images)
+            {
+                string uri = a.IsImage ? a.ThumbDataUri() : null;
+                if (uri != null) sb.Append("<img src=\"").Append(uri).Append("\" style=\"max-height:160px;margin:0 6px 4px 0;border:1px solid #666\" title=\"")
+                                   .Append(WebUtility.HtmlEncode(a.Name)).Append("\">");
+            }
+            return sb.Length > 0 ? "<div>" + sb + "</div>" : null;
+        }
+
         // ---------------------------------------------------------------- rendering
 
-        private static string Bubble(string role, string text)
+        private static string Bubble(string role, string text, string extraHtml = null)
         {
             if (role == "system")
                 return "<table width=\"100%\" cellpadding=\"2\"><tr><td align=\"center\"><span class=\"sys\">" +
@@ -374,6 +526,7 @@ namespace AutoGAD
 
             string body = role == "assistant" ? Markdown.ToHtml(text)
                                               : WebUtility.HtmlEncode(text).Replace("\r\n", "\n").Replace("\n", "<br>");
+            if (extraHtml != null) body = extraHtml + body;
             bool user = role == "user";
             string bg = user ? UserBg : BotBg, who = user ? "You" : "AutoGAD";
             string bubble =
@@ -394,13 +547,30 @@ namespace AutoGAD
                 var el = _web.Document?.GetElementById("chat");
                 if (el == null) return;
                 var sb = new StringBuilder();
-                foreach (var (role, text) in _transcript) sb.Append(Bubble(role, text));
+                for (int i = 0; i < _transcript.Count; i++)
+                    sb.Append(Bubble(_transcript[i].role, _transcript[i].text, _thumbs.TryGetValue(i, out var th) ? th : null));
                 if (_current != null) sb.Append(Bubble("assistant", _current.Length == 0 ? "…" : _current));
                 el.InnerHtml = sb.ToString();
                 var body = _web.Document.Body;
                 if (body != null) _web.Document.Window?.ScrollTo(0, body.ScrollRectangle.Height);
             }
             catch { /* the WebBrowser can be torn down while AutoCAD closes */ }
+        }
+
+        private void CopySelection()
+        {
+            try { _web.Document?.ExecCommand("Copy", false, null); } catch { }
+        }
+
+        /// <summary>The whole conversation as plain text (the raw message text, not the rendered HTML).</summary>
+        private void CopyAll()
+        {
+            var sb = new StringBuilder();
+            foreach (var m in _transcript)
+                sb.Append(m.role == "user" ? "You" : m.role == "assistant" ? "AutoGAD" : "Note").Append(":\r\n")
+                  .Append((m.text ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n")).Append("\r\n\r\n");
+            if (_current != null) sb.Append("AutoGAD:\r\n").Append(_current).Append("\r\n");
+            try { if (sb.Length > 0) Clipboard.SetText(sb.ToString()); } catch { }
         }
 
         private void SetStatus(string s)
@@ -426,6 +596,10 @@ namespace AutoGAD
                 e.SuppressKeyPress = true;
                 await Run();
             }
+            else if (e.Control && e.KeyCode == Keys.V && !Clipboard.ContainsText())
+            {
+                if (PasteFromClipboard()) e.SuppressKeyPress = true;
+            }
         }
 
         private void OnAutoToggled(object sender, EventArgs e)
@@ -439,12 +613,6 @@ namespace AutoGAD
         {
             try { Config.SaveSettings(effort: level); } catch { }
             ReloadSettings();
-        }
-
-        private void OnKey()
-        {
-            if (ApiKeyForm.Prompt()) ReloadSettings();
-            ShowWelcome();
         }
 
         private void OnSettings()
@@ -475,6 +643,7 @@ namespace AutoGAD
             var doc = AcApp.DocumentManager.MdiActiveDocument;
             if (doc != null) _agent?.Reset(doc);
             _transcript.Clear();
+            _thumbs.Clear();
             _current = null;
             RefreshDocLabel();
             AppendSystem("Conversation reset; the drawing snapshot will be re-read on the next question. " +
@@ -492,20 +661,25 @@ namespace AutoGAD
         {
             if (_busy) return;
             string prompt = _input.Text.Trim();
-            if (prompt.Length == 0) return;
+            if (prompt.Length == 0 && _pending.Count == 0) return;
+            if (McpServer.CallInFlight)
+            {
+                AppendSystem("Claude Code is running a tool through the MCP server - send the question again when it finishes.");
+                return;
+            }
 
             var cfg = Config.Load();
             if (!cfg.HasApiKey)
             {
-                AppendSystem("No API key set — opening the key dialog…");
-                if (!ApiKeyForm.Prompt())
+                AppendSystem("No " + cfg.ProviderLabel + " API key set — opening Settings…");
+                SettingsForm.Prompt();
+                cfg = Config.Load();
+                if (!cfg.HasApiKey)
                 {
-                    AppendSystem("An Anthropic API key is required. Click **Key** (or run AUTOGADKEY) when you have one.");
+                    AppendSystem("Still no API key — the question was not sent. Open **Settings** (AUTOGADSET), paste the key of the provider you use and Save.");
                     return;
                 }
-                cfg = Config.Load();
-                if (!cfg.HasApiKey) { AppendSystem("Still no key — aborting."); return; }
-                AppendSystem("Key saved to " + Config.FilePath);
+                ReloadSettings();
             }
             if (_agent == null) _agent = new Agent(cfg); else _agent.SetConfig(cfg);
             SyncFromConfig(cfg);
@@ -513,23 +687,36 @@ namespace AutoGAD
             Document doc = AcApp.DocumentManager.MdiActiveDocument;
             if (doc == null) { AppendSystem("No active drawing — open one first."); return; }
 
-            _busy = true; _send.Enabled = false; _input.ReadOnly = true;
+            _busy = true; _send.Text = "Stop"; _input.ReadOnly = true;
+            _turnCancellation = new CancellationTokenSource();
+            McpServer.ChatBusy = true;      // an external tool call must not interleave with this turn
             _input.Clear();
+            var images = new List<Attachment>(_pending);
+            _pending.Clear();
+            RefreshChips();
             RefreshDocLabel();
             LoadHistory();                     // switch transcript if the active drawing changed
-            _transcript.Add(("user", prompt));
-            _history?.Append("user", prompt);
+            string shown = prompt;
+            if (images.Count > 0) shown = (prompt.Length > 0 ? prompt + "\n" : "") + "📎 " + string.Join(", ", images.Select(a => a.Name));
+            _transcript.Add(("user", shown));
+            string thumbs = images.Count > 0 ? ThumbsHtml(images) : null;
+            if (thumbs != null) _thumbs[_transcript.Count - 1] = thumbs;
+            _history?.Append("user", shown);
             _current = "";
             Render();
             SetStatus("Thinking…");
 
             try
             {
-                await _agent.AskAsync(doc, prompt, OnText, SetStatus);
+                await _agent.AskAsync(doc, prompt, images, OnText, SetStatus, _turnCancellation.Token);
+            }
+            catch (OperationCanceledException) when (_turnCancellation.IsCancellationRequested)
+            {
+                _current = (_current ?? "") + "\n\n**Stopped by you.** Completed drawing changes remain. Inspect the drawing before retrying; use AutoCAD Undo if needed.";
             }
             catch (Exception ex)
             {
-                _current = (_current ?? "") + "\n\n**Error:** " + ex.Message;
+                _current = (_current ?? "") + "\n\n**Error:** " + LlmErrors.Describe(cfg, ex);
             }
             finally
             {
@@ -541,7 +728,9 @@ namespace AutoGAD
                 }
                 Render();
                 SetStatus("");
-                _busy = false; _send.Enabled = true; _input.ReadOnly = false;
+                _turnCancellation.Dispose(); _turnCancellation = null;
+                _busy = false; _send.Text = "Send"; _send.Enabled = true; _input.ReadOnly = false;
+                McpServer.ChatBusy = false;
                 _input.Focus();
             }
         }

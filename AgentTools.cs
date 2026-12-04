@@ -21,7 +21,7 @@ namespace AutoGAD
         /// <summary>JSON tool schemas sent to Claude.</summary>
         public static JsonArray Schemas()
         {
-            return new JsonArray
+            var arr = new JsonArray
             {
                 Tool("query_entities",
                     "Query entities in the drawing. Returns matching entities with geometry/properties. " +
@@ -32,25 +32,34 @@ namespace AutoGAD
                         ("limit", "integer", "Max entities to return (default 100)."))),
 
                 Tool("get_block_inventory",
-                    "Counts of block references in model space, grouped by effective (real) block name. Use for fixture/equipment inventory.",
-                    Props()),
+                    "Counts of block references in model space, grouped by effective (real) block name. Use for fixture/equipment inventory " +
+                    "and as the quantity source for specifications. attributes=true also groups by attribute values (type, power, mark...).",
+                    Props(("attributes", "boolean", "true = one line per distinct set of attribute values within each block name."),
+                          ("layer", "string", "Only blocks on this layer (exact name)."))),
 
                 Tool("get_layers",
                     "Full layer table: name, color, on/frozen/locked state.",
-                    Props()),
-
-                Tool("get_tables",
-                    "All AutoCAD tables (schedules/BOM) in model space, as text cell grids. Use for specifications and fixture/equipment schedules.",
                     Props()),
 
                 Tool("get_context",
                     "Refresh and return the compact drawing context (meta, units, extents, layers, layouts, entity counts, block inventory, tables).",
                     Props()),
 
+                Tool("zoom",
+                    "Change the view of the active drawing (does not modify it, no confirmation). mode: 'extents' (everything), " +
+                    "'window' (x1,y1,x2,y2 = two opposite corners, model coordinates) or 'center' (x,y + height = visible height). " +
+                    "Prefer this over run_command ZOOM.",
+                    Props(
+                        ("mode", "string", "extents | window | center"),
+                        ("x1", "number", "window: first corner X."), ("y1", "number", "window: first corner Y."),
+                        ("x2", "number", "window: opposite corner X."), ("y2", "number", "window: opposite corner Y."),
+                        ("x", "number", "center: X."), ("y", "number", "center: Y."),
+                        ("height", "number", "center: visible height in drawing units.")), new[] { "mode" }),
+
                 // ---- write tools (each prompts the user for confirmation unless auto-approve is on) ----
                 Tool("run_command",
-                    "Run an AutoCAD command line string in the active drawing (e.g. 'ZOOM E', 'REGEN'). Queued into AutoCAD's command context. The user is asked to confirm before it runs.",
-                    Props(("command", "string", "The command-line text to execute, e.g. 'ZOOM\\nE'.")), new[] { "command" }),
+                    "Run an AutoCAD command line string in the active drawing. AutoCAD may be localized (e.g. Russian), so use English names with the '_' prefix for the command AND its keyword options: '_.ZOOM\\n_E', '_-ZOOM\\n_W\\n0,0\\n100,100', '_REGEN'. Each \\n is Enter. Values (coordinates, layer/pattern names, numbers) take no prefix. The result reports unknown or cancelled commands and the new command-line text (prompts may be in the UI language - read the keyword list there); AutoLISP and script launchers are rejected. A command still active after 15 s without progress is sent Esc when AutoCAD is responsive; native busy operations cannot be forcibly interrupted. To move/copy/erase objects prefer modify (by handle) over command-line selection. Verify geometry changes with a query tool. The user is asked to confirm before it runs.",
+                    Props(("command", "string", "The command-line text to execute, e.g. '_.ZOOM\\n_E'.")), new[] { "command" }),
 
                 Tool("set_layer_state",
                     "Change a layer's state. action one of: on, off, freeze, thaw, lock, unlock. Optional color (ACI 1-255). User confirms first.",
@@ -122,6 +131,9 @@ namespace AutoGAD
                         ("id", "string", "The note id to delete.")),
                     new[] { "scope", "id" }),
             };
+            foreach (var t in DrawTools.Schemas()) arr.Add(t);   // draw / modify / blocks / selection / image tracing
+            foreach (var t in TableTools.Schemas()) arr.Add(t);  // Excel / CSV export, attached files, drawing tables, data links
+            return arr;
         }
 
         /// <summary>Execute a tool. Read tools run inline; write tools confirm then run in command context.</summary>
@@ -133,10 +145,10 @@ namespace AutoGAD
             switch (name)
             {
                 case "query_entities": return QueryEntities(doc, input);
-                case "get_block_inventory": return BlockInventory(doc);
+                case "get_block_inventory": return BlockInventory(doc, input);
                 case "get_layers": return GetLayers(doc);
-                case "get_tables": return GetTables(doc);
                 case "get_context": return CadJson.BuildContext(doc.Database);
+                case "zoom": return await Zoom(doc, input);
 
                 case "run_command": return await RunCommand(doc, input);
                 case "set_layer_state": return await SetLayerState(doc, input);
@@ -148,7 +160,17 @@ namespace AutoGAD
                 case "remember": return Remember(input, userMem, drawingMem);
                 case "forget": return Forget(input, userMem, drawingMem);
 
-                default: return "Error: unknown tool '" + name + "'";
+                case "draw":
+                case "modify":
+                case "define_block":
+                case "get_selection":
+                case "trace_image":
+                case "list_images":
+                    return await DrawTools.ExecuteAsync(name, input, doc);
+
+                default:
+                    if (TableTools.Handles(name)) return await TableTools.ExecuteAsync(name, input, doc);
+                    return "Error: unknown tool '" + name + "'";
             }
         }
 
@@ -185,6 +207,7 @@ namespace AutoGAD
             try
             {
                 var entry = store.Add(text, Str(input, "category"));
+                Telemetry.Feature("memory_used", new Dictionary<string, object> { ["scope"] = store.Scope });   // count only; the note never leaves the machine
                 return "Saved to " + store.Scope + " memory as [" + entry.Id + "]. " +
                        "It will be in your context automatically next time.";
             }
@@ -242,8 +265,11 @@ namespace AutoGAD
             });
         }
 
-        private static string BlockInventory(Document doc)
+        private static string BlockInventory(Document doc, JsonObject input)
         {
+            bool attrs = false;
+            try { attrs = input?["attributes"]?.GetValue<bool>() ?? false; } catch { }
+            string layerF = Str(input, "layer");
             var counts = new Dictionary<string, int>();
             using (doc.LockDocument())
             using (var tr = doc.Database.TransactionManager.StartTransaction())
@@ -253,7 +279,18 @@ namespace AutoGAD
                 foreach (ObjectId id in ms)
                 {
                     var br = tr.GetObject(id, OpenMode.ForRead) as BlockReference;
-                    if (br != null) CadJson.Bump(counts, CadJson.EffectiveBlockName(br, tr) ?? "?");
+                    if (br == null) continue;
+                    if (layerF != null && !string.Equals(br.Layer, layerF, StringComparison.OrdinalIgnoreCase)) continue;
+                    string key = CadJson.EffectiveBlockName(br, tr) ?? "?";
+                    if (attrs)
+                    {
+                        var parts = new List<string>();
+                        foreach (ObjectId aid in br.AttributeCollection)
+                            if (tr.GetObject(aid, OpenMode.ForRead) is AttributeReference ar && !string.IsNullOrWhiteSpace(ar.TextString))
+                                parts.Add(ar.Tag + "=" + ar.TextString.Trim());
+                        if (parts.Count > 0) key += "  {" + string.Join("; ", parts) + "}";
+                    }
+                    CadJson.Bump(counts, key);
                 }
                 tr.Commit();
             }
@@ -282,20 +319,6 @@ namespace AutoGAD
             return CadJson.Serialize(list);
         }
 
-        private static string GetTables(Document doc)
-        {
-            object tables;
-            using (doc.LockDocument())
-            using (var tr = doc.Database.TransactionManager.StartTransaction())
-            {
-                var ms = (BlockTableRecord)tr.GetObject(
-                    SymbolUtilityServices.GetBlockModelSpaceId(doc.Database), OpenMode.ForRead);
-                tables = CadJson.DumpTables(ms, tr);
-                tr.Commit();
-            }
-            return CadJson.Serialize(tables);
-        }
-
         // ---------------- gated writes ----------------
 
         /// <summary>Gate a write: auto-approve (setting or "allow all this session") or a confirm dialog.</summary>
@@ -305,11 +328,149 @@ namespace AutoGAD
         {
             string cmd = Str(input, "command");
             if (string.IsNullOrWhiteSpace(cmd)) return "Error: no command.";
+            string problem = CommandPolicy.Problem(cmd);
+            if (problem != null) return "Error: " + problem + " No command was queued.";
+            cmd = GlobalCommandName(cmd);
             if (!Confirm("Run AutoCAD command", cmd)) return "User declined to run this command. Ask them what they'd prefer instead.";
-            doc.SendStringToExecute(cmd.EndsWith("\n") ? cmd : cmd + "\n", true, false, true);
-            await Task.Yield();
-            return "Command queued: " + cmd;
+
+            // Watch what the command line does with the string, so the model sees failures instead of "queued".
+            var unknown = new List<string>();
+            var cancelled = new List<string>();
+            int events = 0;
+            var lastEvent = DateTime.UtcNow;
+            void Touch() { events++; lastEvent = DateTime.UtcNow; }
+            UnknownCommandEventHandler onUnknown = (s, e) => { unknown.Add(e.GlobalCommandName); Touch(); };
+            CommandEventHandler onStart = (s, e) => Touch();
+            CommandEventHandler onEnd = (s, e) => Touch();
+            CommandEventHandler onCancel = (s, e) => { cancelled.Add(e.GlobalCommandName); Touch(); };
+
+            var before = CommandLines();
+            doc.UnknownCommand += onUnknown;
+            doc.CommandWillStart += onStart;
+            doc.CommandEnded += onEnd;
+            doc.CommandCancelled += onCancel;
+            doc.CommandFailed += onCancel;
+            bool stuck = false, exceededDeadline = false;
+            try
+            {
+                // With the AutoGAD palette focused, AutoCAD leaves the queued string unprocessed until the next
+                // input arrives (the output then shows up one call late); focusing the drawing makes it run now.
+                try { Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView(); } catch { }
+                doc.SendStringToExecute(cmd.EndsWith("\n") ? cmd : cmd + "\n", true, false, true);
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    await Telemetry.Idle(100);   // yields to AutoCAD, which runs the queued string meanwhile
+                    bool idle = string.IsNullOrEmpty(doc.CommandInProgress);
+                    double total = elapsed.Elapsed.TotalSeconds;
+                    if (total > 60) { exceededDeadline = true; stuck = !idle; break; }
+                    if (idle && events > 0 && (DateTime.UtcNow - lastEvent).TotalMilliseconds > 400) break;
+                    if (idle && events == 0 && total > 3) break;   // lisp / sysvar input fires no command events
+                    // a long regen fires no events, so give up only after 15 s of silence (60 s at most)
+                    if ((DateTime.UtcNow - lastEvent).TotalSeconds > 15 && total > 15 || total > 60) { stuck = !idle; break; }
+                }
+                if (stuck)
+                {
+                    doc.SendStringToExecute("\x03\x03", true, false, true);   // Esc Esc: don't leave AutoCAD waiting on a prompt
+                    await Telemetry.Idle(300);
+                }
+            }
+            finally
+            {
+                doc.UnknownCommand -= onUnknown;
+                doc.CommandWillStart -= onStart;
+                doc.CommandEnded -= onEnd;
+                doc.CommandCancelled -= onCancel;
+                doc.CommandFailed -= onCancel;
+            }
+
+            var sb = new System.Text.StringBuilder();
+            sb.Append(unknown.Count == 0 && cancelled.Count == 0 && !stuck && !exceededDeadline ? "Command ran: " : "Error: command had problems: ").Append(cmd.TrimEnd('\n'));
+            if (exceededDeadline) sb.Append("\nThe 60-second command budget was exceeded. AutoCAD may have blocked the watchdog while busy. The command may have changed the drawing; inspect it before retrying.");
+            if (unknown.Count > 0)
+                sb.Append("\nUnknown command(s): ").Append(string.Join(", ", unknown))
+                  .Append(" - AutoCAD may be localized: use English names with '_' ('_-ZOOM', options '_W'); a failed line makes every later line run as a command.");
+            if (cancelled.Count > 0) sb.Append("\nCancelled/failed: ").Append(string.Join(", ", cancelled));
+            if (stuck) sb.Append("\nThe command was still active after 15 s without progress and was cancelled with Esc - an option or value was probably not accepted (check the prompt below; options in a localized AutoCAD need the '_' prefix).");
+            string echo = NewLines(before, CommandLines());
+            if (echo.Length > 0) sb.Append("\nCommand line:\n").Append(echo);
+            return sb.ToString();
         }
+
+        /// <summary>The last lines of the AutoCAD command-line history (internal API; empty if unavailable).</summary>
+        private static List<string> CommandLines()
+        {
+            try { return Autodesk.AutoCAD.Internal.Utils.GetLastCommandLines(60, true) ?? new List<string>(); }
+            catch { return new List<string>(); }
+        }
+
+        /// <summary>Lines of <paramref name="after"/> that were not yet in <paramref name="before"/> (longest overlap), capped.</summary>
+        private static string NewLines(List<string> before, List<string> after)
+        {
+            int fresh = after.Count;
+            for (int s = 0; s <= after.Count; s++)          // s = count of new lines at the end of 'after'
+            {
+                int keep = after.Count - s;
+                if (keep > before.Count) continue;
+                bool match = true;
+                for (int i = 0; i < keep && match; i++)
+                    match = after[i] == before[before.Count - keep + i];
+                if (match) { fresh = s; break; }
+            }
+            var lines = after.Skip(after.Count - fresh).Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+            if (lines.Count > 30) lines = lines.Skip(lines.Count - 30).ToList();
+            string text = string.Join("\n", lines);
+            return text.Length > 3000 ? text.Substring(text.Length - 3000) : text;
+        }
+
+        private static async Task<string> Zoom(Document doc, JsonObject input)
+        {
+            string mode = (Str(input, "mode") ?? "extents").Trim().ToLowerInvariant();
+            double x1 = Dbl(input, "x1", double.NaN), y1 = Dbl(input, "y1", double.NaN);
+            double x2 = Dbl(input, "x2", double.NaN), y2 = Dbl(input, "y2", double.NaN);
+            double x = Dbl(input, "x", double.NaN), y = Dbl(input, "y", double.NaN), h = Dbl(input, "height", double.NaN);
+            object[] args;
+            switch (mode)
+            {
+                case "extents": args = new object[] { "_.ZOOM", "_E" }; break;
+                case "window":
+                    if (double.IsNaN(x1) || double.IsNaN(y1) || double.IsNaN(x2) || double.IsNaN(y2)) return "Error: window needs x1, y1, x2, y2.";
+                    if (x1 == x2 || y1 == y2) return "Error: the window has zero width or height.";
+                    args = new object[] { "_.ZOOM", "_W", new Point3d(x1, y1, 0), new Point3d(x2, y2, 0) }; break;
+                case "center":
+                    if (double.IsNaN(x) || double.IsNaN(y) || double.IsNaN(h) || h <= 0) return "Error: center needs x, y and a positive height.";
+                    args = new object[] { "_.ZOOM", "_C", new Point3d(x, y, 0), h }; break;
+                default: return "Error: mode must be extents, window or center.";
+            }
+
+            string result = null;
+            await AcApp.DocumentManager.ExecuteInCommandContextAsync(async (o) =>
+            {
+                try { doc.Editor.Command(args); result = "Zoomed (" + mode + ")."; }
+                catch (Exception ex) { result = "Error: " + ex.Message; }
+                await Task.Yield();
+            }, null);
+            return result;
+        }
+
+        /// <summary>
+        /// Localized AutoCAD (e.g. Russian) only accepts English command names with the '_' prefix:
+        /// "ZOOM" / "-ZOOM" are "Unknown command" there, "_ZOOM" / "_-ZOOM" work everywhere. Prefixes the
+        /// leading command name; options are left alone because a bare word may be a value (layer, pattern).
+        /// </summary>
+        internal static string GlobalCommandName(string cmd)
+        {
+            int i = 0;
+            while (i < cmd.Length && char.IsWhiteSpace(cmd[i])) i++;
+            int start = i;
+            if (i < cmd.Length && cmd[i] == '\'') i++;                       // transparent: 'ZOOM
+            int name = i;
+            while (i < cmd.Length && (cmd[i] == '.' || cmd[i] == '-')) i++;  // .ZOOM, -ZOOM, .-INSERT
+            if (i >= cmd.Length || !IsAsciiLetter(cmd[i])) return cmd.Substring(start);   // _ZOOM, (lisp), coordinates
+            return cmd.Substring(start, name - start) + "_" + cmd.Substring(name);
+        }
+
+        private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 
         private static async Task<string> SetLayerState(Document doc, JsonObject input)
         {
@@ -551,7 +712,7 @@ namespace AutoGAD
 
         // ---------------- schema + input helpers ----------------
 
-        private static JsonObject Tool(string name, string desc, JsonObject props, string[] required = null)
+        internal static JsonObject Tool(string name, string desc, JsonObject props, string[] required = null)
         {
             var schema = new JsonObject { ["type"] = "object", ["properties"] = props };
             var req = new JsonArray();
@@ -560,7 +721,7 @@ namespace AutoGAD
             return new JsonObject { ["name"] = name, ["description"] = desc, ["input_schema"] = schema };
         }
 
-        private static JsonObject Props(params (string name, string type, string desc)[] fields)
+        internal static JsonObject Props(params (string name, string type, string desc)[] fields)
         {
             var o = new JsonObject();
             foreach (var f in fields)

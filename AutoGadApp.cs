@@ -17,8 +17,9 @@ namespace AutoGAD
 {
     /// <summary>
     /// Entry point. On load: creates the AutoGAD ribbon tab + pull-down menu and prepares the config
-    /// folder. Commands: AUTOGAD (chat), AUTOGADKEY, AUTOGADSET, AUTOGADMEM, AUTOGADMEMCLEAR,
-    /// AUTOGADRESET, AUTOGADVER, AUTOGADCFG.
+    /// folder. Commands: AUTOGAD (chat), AUTOGADTRACE (image → lines), AUTOGADSET (settings incl. the API key;
+    /// AUTOGADKEY opens the same dialog), AUTOGADMEM,
+    /// AUTOGADMEMCLEAR, AUTOGADRESET, AUTOGADVER, AUTOGADCFG, AUTOGADMCP (Claude Code registration).
     /// </summary>
     public class AutoGadApp : IExtensionApplication
     {
@@ -32,15 +33,31 @@ namespace AutoGAD
             AcApp.Idle += OnFirstIdle;
         }
 
-        public void Terminate() { }
+        public void Terminate()
+        {
+            McpServer.Stop();
+            Telemetry.EndSession();
+        }
 
         private static void OnFirstIdle(object sender, EventArgs e)
         {
             AcApp.Idle -= OnFirstIdle;
-            try { Config.Load(); } catch { }        // creates %APPDATA%\AutoGAD + memory/history, migrates an installer-provided key
+            Config cfg = null;
+            try { cfg = Config.Load(); } catch { }  // creates %APPDATA%\AutoGAD + memory/history, migrates an installer-provided key
             RibbonUi.Install();
             RibbonUi.AddPulldownMenu();
+            Telemetry.StartSession();               // anonymous usage statistics (opt-out in Settings)
             Editor()?.WriteMessage("\nAutoGAD " + Config.Version + " loaded. Ribbon tab: AutoGAD · command: AUTOGAD\n");
+            if (Telemetry.RecoveryNotice != null) Editor()?.WriteMessage("\nAutoGAD recovery: " + Telemetry.RecoveryNotice + "\n");
+            try { McpServer.Init(); McpServer.Apply(cfg); } catch { }   // local MCP server for Claude Code, if enabled
+        }
+
+        /// <summary>The memory stores the chat agent holds for this drawing, or fresh ones when no chat has run yet.</summary>
+        internal static (Memory user, Memory drawing) MemoriesFor(Document doc)
+        {
+            var agent = _chat?.AgentOrNull;
+            if (agent != null && doc != null) return agent.Memories(doc);
+            return (Memory.LoadUser(), doc?.Database != null ? Memory.LoadDrawing(doc.Database, doc.Name) : null);
         }
 
         private static Editor Editor() => AcApp.DocumentManager.MdiActiveDocument?.Editor;
@@ -71,24 +88,25 @@ namespace AutoGAD
             chat.OnDocumentChanged();
         }
 
-        /// <summary>Set, replace or remove the Anthropic API key.</summary>
+        /// <summary>Open the chat palette and send a prompt, optionally with images (Trace dialog).</summary>
+        public static void AskAi(string prompt, System.Collections.Generic.IList<Attachment> images = null)
+        {
+            var chat = Chat;
+            _ps.Visible = true;
+            chat.OnDocumentChanged();
+            chat.Submit(prompt, images);
+        }
+
+        /// <summary>Image → polylines (local tracer with preview), or send the image to the AI to be redrawn.</summary>
+        [CommandMethod("AUTOGADTRACE")]
+        public void Trace() => TraceForm.Open();
+
+        /// <summary>Kept for old habits and docs: the API key now lives in the Settings dialog (AUTOGADSET).</summary>
         [CommandMethod("AUTOGADKEY")]
         public void SetApiKey()
         {
-            var ed = Editor();
-            if (!ApiKeyForm.Prompt())
-            {
-                ed?.WriteMessage("\nAutoGAD: API key unchanged.");
-                return;
-            }
-
-            _chat?.ReloadSettings();   // next question uses the new key, no AutoCAD restart needed
-            _chat?.ShowWelcome();
-
-            var cfg = Config.Load();
-            ed?.WriteMessage(cfg.HasApiKey
-                ? "\nAutoGAD: API key updated (" + (cfg.ApiKeySource == "env" ? "from " + cfg.EnvVarName : Config.FilePath) + ")."
-                : "\nAutoGAD: API key removed. Run AUTOGADKEY to set a new one.");
+            Editor()?.WriteMessage("\nAutoGAD: the API key is set in Settings (AUTOGADSET) - opening it.");
+            Settings();
         }
 
         /// <summary>Model, effort, max tokens, refusal fallback, auto-approve.</summary>
@@ -100,7 +118,31 @@ namespace AutoGAD
             _chat?.ReloadSettings();
             var cfg = Config.Load();
             ed?.WriteMessage("\nAutoGAD: " + cfg.ProviderLabel + " · " + cfg.Model + " · effort " + cfg.Effort + " · max " + cfg.MaxTokens +
-                             " tokens · fallback " + (cfg.Fallbacks ? "on" : "off") + " · auto-approve " + (cfg.AutoApprove ? "on" : "off") + ".");
+                             " tokens · fallback " + (cfg.Fallbacks ? "on" : "off") + " · auto-approve " + (cfg.AutoApprove ? "on" : "off") +
+                             " · MCP server " + (cfg.Mcp ? "on" : "off") + ".");
+            McpServer.Apply(cfg);
+            if (cfg.Mcp && !McpServer.Running)
+                ed?.WriteMessage("\nAutoGAD: the MCP server did not start: " + McpServer.LastError);
+        }
+
+        /// <summary>Status of the local MCP server and the one-line command that registers it in Claude Code (also copied to the clipboard).</summary>
+        [CommandMethod("AUTOGADMCP")]
+        public void McpInfo()
+        {
+            var ed = Editor();
+            var cfg = Config.Load();
+            string cmd = McpServer.RegisterCommand(cfg);
+            string state = McpServer.Running ? "running on http://127.0.0.1:" + McpServer.Port + McpServer.Endpoint
+                         : cfg.Mcp ? "enabled but NOT running: " + (McpServer.LastError ?? "unknown error")
+                         : "off - enable it in Settings (AUTOGADSET)";
+            bool copied = false;
+            try { System.Windows.Forms.Clipboard.SetText(cmd); copied = true; } catch { }
+            ed?.WriteMessage("\nAutoGAD MCP server: " + state +
+                             "\n  Register once in a terminal" + (copied ? " (copied to the clipboard)" : "") + ":" +
+                             "\n  " + cmd +
+                             "\n  Then in Claude Code: /mcp shows 'autogad' connected; its tools work on the active drawing." +
+                             "\n  Remove with: claude mcp remove autogad\n");
+            Telemetry.Feature("mcp_info", new System.Collections.Generic.Dictionary<string, object> { ["running"] = McpServer.Running });
         }
 
         /// <summary>Show and edit what the agent has remembered about this drawing and this user.</summary>
@@ -108,11 +150,9 @@ namespace AutoGAD
         public void ShowMemory()
         {
             var doc = AcApp.DocumentManager.MdiActiveDocument;
-            var agent = _chat?.AgentOrNull;
-            var (user, drawing) = agent != null ? agent.Memories(doc)
-                                                : (Memory.LoadUser(), doc?.Database != null ? Memory.LoadDrawing(doc.Database, doc.Name) : null);
+            var (user, drawing) = MemoriesFor(doc);
             bool changed = MemoryForm.Prompt(user, drawing, _chat != null ? (Action)_chat.ClearHistory : null);
-            if (changed && doc != null) agent?.Reset(doc);   // next turn rebuilds the system prompt from the edited stores
+            if (changed && doc != null) _chat?.AgentOrNull?.Reset(doc);   // next turn rebuilds the system prompt from the edited stores
         }
 
         /// <summary>Erase remembered notes from the command line, after asking which store.</summary>
@@ -181,7 +221,7 @@ namespace AutoGAD
                     : cfg.ApiKeySource == "env" ? "set (" + cfg.EnvVarName + ")"
                     : "set (encrypted in config.json)";
                 settings = cfg.ProviderLabel + " · " + cfg.Model + " · effort " + cfg.Effort + " · max " + cfg.MaxTokens + " tokens" +
-                           (cfg.AutoApprove ? " · auto-approve" : "");
+                           (cfg.AutoApprove ? " · auto-approve" : "") + " · usage statistics " + (cfg.Telemetry ? "on" : "off");
             }
             catch (System.Exception ex) { key = "unreadable: " + ex.Message; settings = "?"; }   // Autodesk.AutoCAD.Runtime also defines Exception
 
@@ -195,13 +235,13 @@ namespace AutoGAD
             else Console.WriteLine(text);   // core console / no active document
         }
 
-        /// <summary>Open config.json in Notepad. The key is encrypted — use AUTOGADKEY for that; AUTOGADSET edits the rest.</summary>
+        /// <summary>Open config.json in Notepad. The key is encrypted — AUTOGADSET edits it and the rest.</summary>
         [CommandMethod("AUTOGADCFG")]
         public void OpenConfig()
         {
             Config.Load();   // makes sure the file exists
             Editor()?.WriteMessage("\nAutoGAD config: " + Config.FilePath +
-                                   "\nThe apiKeyEnc value is encrypted — use AUTOGADKEY to change the key.");
+                                   "\nThe apiKeyEnc value is encrypted — change the key in Settings (AUTOGADSET).");
             try { System.Diagnostics.Process.Start("notepad.exe", Config.FilePath); } catch { }
         }
     }

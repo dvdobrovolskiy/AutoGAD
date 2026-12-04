@@ -13,7 +13,7 @@
     <AssemblyName>AutoGAD</AssemblyName>
     <RootNamespace>AutoGAD</RootNamespace>
     <!-- Kept in sync with version.txt by make_installer.bat; shown by AUTOGADVER and in the palette. -->
-    <Version>1.0.7</Version>
+    <Version>1.0.25</Version>
     <!-- AutoCAD provides the API assemblies and the shared framework; don't copy them. -->
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -39,6 +39,7 @@
   </Target>
 
   <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
     <Reference Include="acmgd">
       <HintPath>$(AcadDir)\acmgd.dll</HintPath>
       <Private>false</Private>

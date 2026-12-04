@@ -136,7 +136,7 @@ namespace AutoGAD
                     rows.Add(row);
                 }
                 if (seen.Add(key.ToString())) // skip duplicated copies of the same table
-                    tables.Add(new Dictionary<string, object> { ["rows"] = tb.Rows.Count, ["cols"] = tb.Columns.Count, ["cells"] = rows });
+                    tables.Add(new Dictionary<string, object> { ["handle"] = tb.Handle.ToString(), ["rows"] = tb.Rows.Count, ["cols"] = tb.Columns.Count, ["cells"] = rows });
             }
             return tables;
         }

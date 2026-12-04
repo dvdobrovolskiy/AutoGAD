@@ -5,7 +5,11 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 
+#if REVITGAD
+namespace RevitGAD
+#else
 namespace AutoGAD
+#endif
 {
     /// <summary>
     /// DPAPI wrapper (crypt32.dll) used to keep the Anthropic API key out of plain text on disk.
@@ -59,7 +63,7 @@ namespace AutoGAD
                 Marshal.Copy(input, 0, inBlob.pbData, input.Length);
 
                 bool ok = encrypt
-                    ? CryptProtectData(ref inBlob, "AutoGAD API key", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                    ? CryptProtectData(ref inBlob, typeof(DataProtection).Assembly.GetName().Name + " API key", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
                         CRYPTPROTECT_UI_FORBIDDEN, out outBlob)
                     : CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
                         CRYPTPROTECT_UI_FORBIDDEN, out outBlob);

@@ -22,15 +22,20 @@ namespace AutoGAD
         /// <summary>Set by "Allow all this session"; never persisted.</summary>
         public static bool Session;
 
+        /// <summary>Outcome of the latest Confirm (null = none since the agent reset it); telemetry counts declined edits.</summary>
+        public static bool? LastDecision;
+
         /// <summary>Ask the user unless auto-approve is on. Must be called on the UI thread.</summary>
         public static bool Confirm(string title, string detail)
         {
-            if (Configured || Session) return true;
+            if (Configured || Session) { LastDecision = true; return true; }
+            using (Telemetry.UserWait())             // the user reading a dialog is not a hang
             using (var f = new ConfirmForm(title, detail))
             {
                 DialogResult r;
                 try { r = AcApp.ShowModalDialog(f); }   // parents to the AutoCAD main window
                 catch { r = f.ShowDialog(); }
+                LastDecision = r == DialogResult.OK;
                 return r == DialogResult.OK;
             }
         }
@@ -105,6 +110,7 @@ namespace AutoGAD
             Controls.Add(buttons);
             AcceptButton = allow;
             CancelButton = deny;
+            Dpi.Apply(this);
             view.Select(0, 0);
         }
 

@@ -5,9 +5,14 @@ using System;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 
+#if REVITGAD
+namespace RevitGAD
+#else
 namespace AutoGAD
+#endif
 {
     /// <summary>Minimal raw-HTTP client for POST /v1/messages (no NuGet deps — robust inside AutoCAD).</summary>
     public class ClaudeClient : ILlmClient
@@ -25,12 +30,13 @@ namespace AutoGAD
         /// One Messages API turn. <paramref name="system"/> is a JSON array of text blocks
         /// (the drawing snapshot carries cache_control). Returns the parsed response object.
         /// </summary>
-        public async Task<JsonObject> CreateMessageAsync(JsonArray system, JsonArray messages, JsonArray tools)
+        public async Task<JsonObject> CreateMessageAsync(JsonArray system, JsonArray messages, JsonArray tools, CancellationToken cancellationToken = default)
         {
             // Clone the caller's arrays: a JsonNode can only have one parent, and these
             // arrays are reused across turns, so assigning them into a fresh body each call
             // would throw "node already has a parent" on the second request.
             var msgs = messages.DeepClone().AsArray();
+            OpenAiClient.StripExtraContent(msgs);   // a conversation begun on an OpenAI-compatible server
             AddCacheBreakpoint(msgs);
 
             var body = new JsonObject
@@ -57,12 +63,16 @@ namespace AutoGAD
                 if (_cfg.Fallbacks) req.Headers.Add("anthropic-beta", FallbackBeta);
                 req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
 
-                using (var resp = await Http.SendAsync(req).ConfigureAwait(false))
+                using (var resp = await Http.SendAsync(req, cancellationToken).ConfigureAwait(false))
                 {
-                    string txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    string txt = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                     if (!resp.IsSuccessStatusCode)
-                        throw new Exception($"Claude API {(int)resp.StatusCode}: {ErrorMessage(txt)}");
-                    return JsonNode.Parse(txt).AsObject();
+                        throw new LlmApiException("Claude", (int)resp.StatusCode, ErrorMessage(txt));
+                    JsonObject reply = null;
+                    try { reply = JsonNode.Parse(txt) as JsonObject; } catch { }
+                    // a proxy or captive portal answering in place of the API
+                    if (reply == null) throw new LlmApiException("Claude", (int)resp.StatusCode, "the reply is not JSON", notApi: true);
+                    return reply;
                 }
             }
         }

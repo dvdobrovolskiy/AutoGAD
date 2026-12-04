@@ -1,21 +1,14 @@
-# AutoGAD — AI-powered assistant / MCP server for AutoCAD 2025 / 2026
+# AutoGAD — Use your AI agent to design in AutoCAD
 
-A persistent, in-CAD AI agent making one more profession obsolete. Does draw by prompt. 
-1. Install plugin
-2. Install Claude / Codex / U_NAME_IT agent locally. 
-3. Ask agent - use AutoGAD with AutoGAD plugin with local MCP server. 
+Work on a drawing the way you work on a codebase with an AI agent. Open your project folder in the Codex desktop app, Claude Code in Claude Desktop, or a terminal agent. Connect it to AutoCAD through AutoGAD’s local MCP server. The agent can then read your project files, inspect the live DWG, make changes you approve, and check its work in the drawing.
 
-When agent will do you job. Guide it, feed with your project so it can do the same. 
-Work in local folder and as agent to create local DB with templates metadata and so on. 
-   
-Work inside AutoCAD as dockable window (just bring your API key, Anthropic or OpenAI (deekseek and other will do)) or use you own agents, desktop or console Claude or ChatGPT or other agents. Just tell agent to open AutoCAD with loaded AutoGAD plugin (just install and u good to go) and ask your agent to "connect to AutoCAD with AutoGAD plugin and local MCP server started". Your agent will be able to do any job AutoCAD can do. 
+Give it the same materials you would give a colleague: a marked-up plan, a reference drawing, your standard blocks, and an example of a finished sheet. Then give it a design task in your own words.
 
-Some demos https://dobrovolskiy.com/autogad
+> Open the two-bedroom apartment plan and the marked-up PDF. Use the lighting blocks and layers from our reference DWG. Draft the lighting plan, flag any locations where the markup is unclear, and give me a fixture schedule. Save the result as a new drawing so I can review it against the original.
 
-Works with files (import some, amend, export result). Ask questions about the active drawing, run engineering
-calculations, and (with confirmation) modify the drawing — all from a docked chat palette. Now served with local MCP server. Open AutoCAD, make sure AutoGAD loaded and local MCP server started (settings), ask your favorite AI agent to connect to use and it will use AutoCAD as a tool in your research.  
-Backed by the Claude API (`claude-opus-5` by default) — or any OpenAI-compatible API (OpenAI,
-OpenRouter, a local server) — with a tool-use loop over the **live** drawing database.
+Keep working in the same project folder. When you settle on a layer convention, a standard detail, or a review checklist, ask the agent to record it there. The next drawing can start with those decisions already in place.
+
+To get started, install AutoGAD, open AutoCAD 2025 or 2026, and enable **Settings → Local MCP server**. The docked chat palette is also available for quick questions and edits inside AutoCAD. [Connect your agent](https://github.com/dvdobrovolskiy/AutoGAD#claude-code-and-other-mcp-clients) · [Watch the demos](https://dobrovolskiy.com/autogad)
 
 **Other plugins in the GAD family**
 

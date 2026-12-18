@@ -523,6 +523,7 @@ namespace AutoGAD
                         pt = pr.Value;
                     }
                     var db = doc.Database;
+                    var progress = McpServer.Progress(doc);
                     using (var tr = db.TransactionManager.StartTransaction())
                     {
                         var ms = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForWrite);
@@ -562,8 +563,10 @@ namespace AutoGAD
                         tr.AddNewlyCreatedDBObject(tb, true);
                         result = "Table inserted: handle " + tb.Handle + ", " + tb.Rows.Count + " rows × " + cols + " columns, top-left (" +
                                  F(pt.X) + ", " + F(pt.Y) + "), size " + F(tb.Width) + " × " + F(tb.Height) + ".";
+                        progress?.Add(tb);
                         tr.Commit();
                     }
+                    progress?.Show();
                     doc.Editor.Regen();
                 }
                 catch (Exception ex) { result = "Error: " + ex.Message; }
@@ -631,6 +634,7 @@ namespace AutoGAD
             {
                 try
                 {
+                    var progress = McpServer.Progress(doc);
                     using (var tr = doc.Database.TransactionManager.StartTransaction())
                     {
                         var tb = FindTable(doc.Database, tr, handle, OpenMode.ForWrite);
@@ -682,8 +686,10 @@ namespace AutoGAD
                         tb.GenerateLayout();
                         result = "Table " + handle + " is now " + tb.Rows.Count + " rows × " + tb.Columns.Count + " columns; " + written + " cell(s) written" +
                                  (failed > 0 ? ", " + failed + " FAILED (first: " + firstError + "). Cells from a data link are read-only - edit the Excel source and call update_data_links." : ".");
+                        progress?.Add(tb, "edit");
                         tr.Commit();
                     }
+                    progress?.Show();
                     doc.Editor.Regen();
                 }
                 catch (Exception ex) { result = "Error: " + ex.Message; }
@@ -784,6 +790,7 @@ namespace AutoGAD
                         pt = pr.Value;
                     }
                     var db = doc.Database;
+                    var progress = McpServer.Progress(doc);
                     using (var tr = db.TransactionManager.StartTransaction())
                     {
                         var dlm = db.DataLinkManager;
@@ -810,8 +817,10 @@ namespace AutoGAD
                         ms.AppendEntity(tb);
                         tr.AddNewlyCreatedDBObject(tb, true);
                         result = "Linked table inserted: handle " + tb.Handle + ", " + tb.Rows.Count + " rows × " + tb.Columns.Count + " columns, data link '" + name + "' → " + connection;
+                        progress?.Add(tb);
                         tr.Commit();
                     }
+                    progress?.Show();
                     doc.Editor.Regen();
                 }
                 catch (Exception ex)

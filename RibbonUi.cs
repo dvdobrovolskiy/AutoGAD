@@ -21,11 +21,9 @@ namespace AutoGAD
 
         private static readonly (string label, string command, string tip, string glyph, System.Drawing.Color color)[] Items =
         {
-            ("Chat",     "AUTOGAD",      "Open the AutoGAD chat palette (Claude inside AutoCAD)", "A", System.Drawing.Color.FromArgb(0, 122, 204)),
-            ("Trace",    "AUTOGADTRACE", "Image → drawing: trace a photo / sketch into polylines locally, or send it to the AI to be redrawn", "I", System.Drawing.Color.FromArgb(160, 100, 40)),
+            ("Chat",     "AUTOGAD",      "Open the AutoGAD chat palette",                       "A", System.Drawing.Color.FromArgb(0, 122, 204)),
             ("Settings", "AUTOGADSET",   "Provider, API key, model, effort, max tokens, auto-approve, MCP server", "S", System.Drawing.Color.FromArgb(90, 90, 96)),
             ("Memory",   "AUTOGADMEM",   "View and edit what AutoGAD remembers",                 "M", System.Drawing.Color.FromArgb(120, 80, 190)),
-            ("Claude Code", "AUTOGADMCP", "Let Claude Code drive this AutoCAD: status of the local MCP server and the registration command", "C", System.Drawing.Color.FromArgb(40, 150, 140)),
             ("Reset",    "AUTOGADRESET", "Forget the current chat and re-read the drawing",      "R", System.Drawing.Color.FromArgb(180, 60, 60)),
         };
 
@@ -177,6 +175,16 @@ namespace AutoGAD
                 }
                 if (!(bool)menu.OnMenuBar)
                     menu.InsertInMenuBar((int)acad.MenuBar.Count);
+
+                // Match both label and macro so custom shortcuts survive upgrades.
+                for (int i = (int)menu.Count - 1; i >= 0; i--)
+                {
+                    dynamic item = menu.Item(i);
+                    string label = ((string)item.Label)?.Replace("&", "");
+                    if ((label == "Trace" && ((string)item.Macro)?.TrimEnd() == "^C^C_AUTOGADTRACE") ||
+                        (label == "Claude Code" && ((string)item.Macro)?.TrimEnd() == "^C^C_AUTOGADMCP"))
+                        item.Delete();
+                }
             }
             catch { }
         }

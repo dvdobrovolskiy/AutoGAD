@@ -29,7 +29,9 @@ namespace AutoGAD
                     Props(
                         ("type", "string", "Entity class-name filter (substring, case-insensitive). Omit for all types."),
                         ("layer", "string", "Layer name filter (exact). Omit for all layers."),
-                        ("limit", "integer", "Max entities to return (default 100)."))),
+                        ("handle", "string", "Inspect a single object by its hexadecimal handle."),
+                        ("offset", "integer", "Skip this many matching entities. Use next_offset to continue."),
+                        ("limit", "integer", "Max entities to return (default 100, capped at 48 during visual editing)."))),
 
                 Tool("get_block_inventory",
                     "Counts of block references in model space, grouped by effective (real) block name. Use for fixture/equipment inventory " +
@@ -144,7 +146,7 @@ namespace AutoGAD
         {
             switch (name)
             {
-                case "query_entities": return QueryEntities(doc, input);
+                case "query_entities": return await QueryEntities(doc, input);
                 case "get_block_inventory": return BlockInventory(doc, input);
                 case "get_layers": return GetLayers(doc);
                 case "get_context": return CadJson.BuildContext(doc.Database);
@@ -230,11 +232,16 @@ namespace AutoGAD
 
         // ---------------- reads ----------------
 
-        private static string QueryEntities(Document doc, JsonObject input)
+        private static async Task<string> QueryEntities(Document doc, JsonObject input)
         {
             string typeF = Str(input, "type");
             string layerF = Str(input, "layer");
-            int limit = Int(input, "limit", 100);
+            string handle = Str(input, "handle")?.Trim();
+            int offset = Math.Max(0, Int(input, "offset", 0));
+            int limit = Math.Max(0, Int(input, "limit", 100));
+            bool visual = McpServer.VisualEditing;
+            if (visual) limit = Math.Min(VisualSteps.Limit, limit);
+            var targets = new List<ObjectId>();
             var results = new List<object>();
             int scanned = 0, matched = 0;
 
@@ -243,25 +250,60 @@ namespace AutoGAD
             {
                 var ms = (BlockTableRecord)tr.GetObject(
                     SymbolUtilityServices.GetBlockModelSpaceId(doc.Database), OpenMode.ForRead);
-                foreach (ObjectId id in ms)
+                IEnumerable<ObjectId> candidates = ms.Cast<ObjectId>();
+                if (!string.IsNullOrEmpty(handle))
+                {
+                    // A client following visual-mode instructions may inspect hundreds of
+                    // known handles. Resolve each directly instead of rescanning the DWG.
+                    ObjectId target;
+                    try { target = doc.Database.GetObjectId(false, new Handle(Convert.ToInt64(handle, 16)), 0); }
+                    catch { return "Error: unknown entity handle."; }
+                    candidates = target.IsNull || target.IsErased ? Array.Empty<ObjectId>() : new[] { target };
+                }
+                foreach (ObjectId id in candidates)
                 {
                     var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                    if (ent == null) continue;
+                    if (ent == null || ent.OwnerId != ms.ObjectId) continue;
                     scanned++;
                     if (typeF != null && ent.GetType().Name.IndexOf(typeF, StringComparison.OrdinalIgnoreCase) < 0) continue;
                     if (layerF != null && !string.Equals(ent.Layer, layerF, StringComparison.OrdinalIgnoreCase)) continue;
-                    matched++;
-                    if (results.Count < limit) results.Add(CadJson.DumpEntity(ent, tr));
+                    if (++matched <= offset) continue;
+                    if (visual)
+                    {
+                        if (targets.Count < limit) targets.Add(id);
+                    }
+                    else if (results.Count < limit) results.Add(CadJson.DumpEntity(ent, tr));
                 }
                 tr.Commit();
             }
+            if (visual) await InspectEntities(doc, targets, results);
+            bool more = matched - offset > results.Count;
             return CadJson.Serialize(new Dictionary<string, object>
             {
                 ["scanned"] = scanned,
                 ["matched"] = matched,
                 ["returned"] = results.Count,
-                ["truncated"] = matched > results.Count,
+                ["truncated"] = more,
+                ["next_offset"] = more && results.Count > 0 ? offset + results.Count : null,
                 ["entities"] = results
+            });
+        }
+
+        internal static Task InspectEntities(Document doc, List<ObjectId> targets, List<object> results)
+        {
+            return McpServer.RunSteps(doc, targets.Count, VisualSteps.InspectMs, i =>
+            {
+                var progress = McpServer.Progress(doc);
+                using (doc.LockDocument())
+                using (var tr = doc.Database.TransactionManager.StartOpenCloseTransaction())
+                {
+                    if (tr.GetObject(targets[i], OpenMode.ForRead) is not Entity entity)
+                        throw new InvalidOperationException("The selected object is no longer available. Query the drawing again.");
+                    results.Add(CadJson.DumpEntity(entity, tr));
+                    progress?.Inspect(entity, i, targets.Count);
+                }
+                progress?.Show(VisualSteps.InspectMs);
+                return Task.CompletedTask;
             });
         }
 
@@ -336,15 +378,21 @@ namespace AutoGAD
             // Watch what the command line does with the string, so the model sees failures instead of "queued".
             var unknown = new List<string>();
             var cancelled = new List<string>();
-            int events = 0;
+            int events = 0, commandDepth = 0;
             var lastEvent = DateTime.UtcNow;
             void Touch() { events++; lastEvent = DateTime.UtcNow; }
             UnknownCommandEventHandler onUnknown = (s, e) => { unknown.Add(e.GlobalCommandName); Touch(); };
-            CommandEventHandler onStart = (s, e) => Touch();
-            CommandEventHandler onEnd = (s, e) => Touch();
-            CommandEventHandler onCancel = (s, e) => { cancelled.Add(e.GlobalCommandName); Touch(); };
+            CommandEventHandler onStart = (s, e) => { commandDepth++; Touch(); };
+            CommandEventHandler onEnd = (s, e) => { commandDepth = Math.Max(0, commandDepth - 1); Touch(); };
+            CommandEventHandler onCancel = (s, e) => { cancelled.Add(e.GlobalCommandName); onEnd(s, e); };
 
             var before = CommandLines();
+            var progress = McpServer.Progress(doc);
+            var database = progress == null ? null : doc.Database;
+            void Changed(object sender, ObjectEventArgs args)
+            {
+                if (commandDepth > 0) progress.OnChange(args);
+            }
             doc.UnknownCommand += onUnknown;
             doc.CommandWillStart += onStart;
             doc.CommandEnded += onEnd;
@@ -353,6 +401,11 @@ namespace AutoGAD
             bool stuck = false, exceededDeadline = false;
             try
             {
+                if (progress != null)
+                {
+                    database.ObjectAppended += Changed;
+                    database.ObjectModified += Changed;
+                }
                 // With the AutoGAD palette focused, AutoCAD leaves the queued string unprocessed until the next
                 // input arrives (the output then shows up one call late); focusing the drawing makes it run now.
                 try { Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView(); } catch { }
@@ -377,12 +430,19 @@ namespace AutoGAD
             }
             finally
             {
+                if (progress != null)
+                {
+                    database.ObjectAppended -= Changed;
+                    database.ObjectModified -= Changed;
+                }
                 doc.UnknownCommand -= onUnknown;
                 doc.CommandWillStart -= onStart;
                 doc.CommandEnded -= onEnd;
                 doc.CommandCancelled -= onCancel;
                 doc.CommandFailed -= onCancel;
             }
+            if (!stuck && !exceededDeadline && unknown.Count == 0 && cancelled.Count == 0)
+                progress?.ShowCommandChanges();
 
             var sb = new System.Text.StringBuilder();
             sb.Append(unknown.Count == 0 && cancelled.Count == 0 && !stuck && !exceededDeadline ? "Command ran: " : "Error: command had problems: ").Append(cmd.TrimEnd('\n'));
@@ -483,6 +543,7 @@ namespace AutoGAD
             string result = "ok";
             await AcApp.DocumentManager.ExecuteInCommandContextAsync(async (o) =>
             {
+                var progress = McpServer.Progress(doc);
                 using (var tr = doc.Database.TransactionManager.StartTransaction())
                 {
                     var lt = (LayerTable)tr.GetObject(doc.Database.LayerTableId, OpenMode.ForRead);
@@ -500,8 +561,11 @@ namespace AutoGAD
                     }
                     if (color >= 1 && color <= 255)
                         l.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, (short)color);
+                    if (result == "ok" || color is >= 1 and <= 255)
+                        progress?.CaptureLayers(tr, doc.Database.CurrentSpaceId, l.ObjectId);
                     tr.Commit();
                 }
+                progress?.Show();
                 await Task.Yield();
             }, null);
             return result;
@@ -518,6 +582,7 @@ namespace AutoGAD
             string result = "created";
             await AcApp.DocumentManager.ExecuteInCommandContextAsync(async (o) =>
             {
+                var progress = McpServer.Progress(doc);
                 using (var tr = doc.Database.TransactionManager.StartTransaction())
                 {
                     var ms = (BlockTableRecord)tr.GetObject(
@@ -531,8 +596,10 @@ namespace AutoGAD
                     ms.AppendEntity(t);
                     tr.AddNewlyCreatedDBObject(t, true);
                     result = "Created text, handle " + t.Handle;
+                    progress?.Add(t);
                     tr.Commit();
                 }
+                progress?.Show();
                 await Task.Yield();
             }, null);
             return result;
@@ -559,12 +626,14 @@ namespace AutoGAD
             int e2 = 0, o2 = 0;
             await AcApp.DocumentManager.ExecuteInCommandContextAsync(async (o) =>
             {
+                var progress = McpServer.Progress(doc);
                 using (var tr = doc.Database.TransactionManager.StartTransaction())
                 {
-                    WalkText(doc.Database, tr, find, repl, true, out e2, out o2);
+                    WalkText(doc.Database, tr, find, repl, true, out e2, out o2, progress);
                     tr.Commit();
                 }
                 doc.Editor.Regen();
+                progress?.Show();
                 await Task.Yield();
             }, null);
             return $"Replaced {o2} occurrence(s) in {e2} object(s).";
@@ -572,13 +641,15 @@ namespace AutoGAD
 
         /// <summary>Find/replace across every text-bearing object in every block record. Counts or writes.</summary>
         private static void WalkText(Database db, Transaction tr, string find, string repl, bool write,
-            out int entities, out int occurrences)
+            out int entities, out int occurrences, DrawingProgress progress = null)
         {
             entities = 0; occurrences = 0;
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             foreach (ObjectId btrId in bt)
             {
                 var btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+                // Definition-local coordinates are not insertion coordinates in the active view.
+                var visible = progress != null && btrId == db.CurrentSpaceId ? progress : null;
                 foreach (ObjectId id in btr)
                 {
                     var obj = tr.GetObject(id, OpenMode.ForRead);
@@ -588,11 +659,13 @@ namespace AutoGAD
                     {
                         entities++; occurrences += hits;
                         if (write) ((DBText)tr.GetObject(id, OpenMode.ForWrite)).TextString = t.TextString.Replace(find, repl);
+                        visible?.Add(t, "edit");
                     }
                     else if (obj is MText m && (hits = Count(m.Contents, find)) > 0)
                     {
                         entities++; occurrences += hits;
                         if (write) ((MText)tr.GetObject(id, OpenMode.ForWrite)).Contents = m.Contents.Replace(find, repl);
+                        visible?.Add(m, "edit");
                     }
                     else if (obj is AttributeDefinition ad && (hits = Count(ad.TextString, find)) > 0)
                     {
@@ -608,10 +681,12 @@ namespace AutoGAD
                             var mt = mlw.MText;
                             mt.Contents = mt.Contents.Replace(find, repl);
                             mlw.MText = mt;
+                            visible?.Add(mlw, "edit");
                         }
                     }
                     else if (obj is Table tb)
                     {
+                        bool changed = false;
                         for (int r = 0; r < tb.Rows.Count; r++)
                             for (int c = 0; c < tb.Columns.Count; c++)
                             {
@@ -621,9 +696,10 @@ namespace AutoGAD
                                 if (h > 0)
                                 {
                                     occurrences += h; entities++;
-                                    if (write) { try { tb.UpgradeOpen(); tb.Cells[r, c].TextString = cell.Replace(find, repl); } catch { } }
+                                    if (write) { try { tb.UpgradeOpen(); tb.Cells[r, c].TextString = cell.Replace(find, repl); changed = true; } catch { } }
                                 }
                             }
+                        if (changed) visible?.Add(tb, "edit");
                     }
                     else if (obj is BlockReference br)
                     {
@@ -636,6 +712,7 @@ namespace AutoGAD
                             {
                                 entities++; occurrences += h;
                                 if (write) ((AttributeReference)tr.GetObject(aid, OpenMode.ForWrite)).TextString = ar.TextString.Replace(find, repl);
+                                visible?.Add(ar, "edit");
                             }
                         }
                     }
@@ -692,6 +769,7 @@ namespace AutoGAD
                     var db = doc.Database;
                     long h = Convert.ToInt64(handle, 16);
                     ObjectId id = db.GetObjectId(false, new Handle(h), 0);
+                    var progress = McpServer.Progress(doc);
                     using (var tr = db.TransactionManager.StartTransaction())
                     {
                         var obj = tr.GetObject(id, OpenMode.ForWrite);
@@ -699,9 +777,11 @@ namespace AutoGAD
                         else if (obj is MText m) m.Contents = text;
                         else if (obj is AttributeReference ar) ar.TextString = text;
                         else { result = "Error: " + obj.GetType().Name + " is not editable text."; tr.Commit(); return; }
+                        progress?.Add((Entity)obj, "edit");
                         tr.Commit();
                     }
                     doc.Editor.Regen();
+                    progress?.Show();
                     result = "Text updated.";
                 }
                 catch (Exception ex) { result = "Error: " + ex.Message; }

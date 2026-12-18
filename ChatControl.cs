@@ -140,7 +140,6 @@ namespace AutoGAD
             bar.Controls.Add(_effortBtn);
             foreach (var (label, tip, fn) in new (string, string, Action)[]
             {
-                ("Trace", "Image → drawing: trace a photo or sketch into polylines, or send it to the AI", () => TraceForm.Open()),
                 ("Settings", "Provider, API key, model, effort, tokens, auto-approve", OnSettings),
                 ("Memory", "View / edit what AutoGAD remembers", OnMemory),
                 ("Reset", "Start a new conversation for this drawing", OnReset),
@@ -664,7 +663,7 @@ namespace AutoGAD
             if (prompt.Length == 0 && _pending.Count == 0) return;
             if (McpServer.CallInFlight)
             {
-                AppendSystem("Claude Code is running a tool through the MCP server - send the question again when it finishes.");
+                AppendSystem("An MCP client is running a tool. Send the question again when it finishes.");
                 return;
             }
 
@@ -686,10 +685,23 @@ namespace AutoGAD
 
             Document doc = AcApp.DocumentManager.MdiActiveDocument;
             if (doc == null) { AppendSystem("No active drawing — open one first."); return; }
+            if (!McpServer.TryStartChat())
+            {
+                AppendSystem("An MCP call started. Send the question again when it finishes.");
+                return;
+            }
 
+            try
+            {
+                await RunTurn(doc, prompt, cfg);
+            }
+            finally { McpServer.EndChat(); }
+        }
+
+        private async Task RunTurn(Document doc, string prompt, Config cfg)
+        {
             _busy = true; _send.Text = "Stop"; _input.ReadOnly = true;
             _turnCancellation = new CancellationTokenSource();
-            McpServer.ChatBusy = true;      // an external tool call must not interleave with this turn
             _input.Clear();
             var images = new List<Attachment>(_pending);
             _pending.Clear();
@@ -730,7 +742,6 @@ namespace AutoGAD
                 SetStatus("");
                 _turnCancellation.Dispose(); _turnCancellation = null;
                 _busy = false; _send.Text = "Send"; _send.Enabled = true; _input.ReadOnly = false;
-                McpServer.ChatBusy = false;
                 _input.Focus();
             }
         }

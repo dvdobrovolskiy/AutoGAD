@@ -36,8 +36,8 @@ What AI can do inside AutoCAD:
   проставь размеры" - and it does.
 - **Image → drawing** — attach a photo, scan or hand sketch (📎, Ctrl+V or drop it on the input). The
   AI *sees* it: a dimensioned sketch is redrawn exactly from the numbers; a photo or artwork is
-  vectorised locally by `trace_image` (no tokens). **AutoGAD → Trace** (`AUTOGADTRACE`) is the same
-  tracer as a dialog with a live preview, for people who want lines without any AI at all.
+  vectorised locally by `trace_image` (no tokens). Enter `AUTOGADTRACE` at the AutoCAD command
+  line to use the same tracer with a live preview and no AI.
 - **Tables, Excel and files** — there is no fixed "specification module": ask for any table
   (*спецификация оборудования и материалов*, ведомость, кабельный журнал, a list of blocks, calculation
   results) and the AI builds it from the live drawing, then puts it where you say - an **Excel / CSV
@@ -101,18 +101,19 @@ pwsh -File install.ps1 -Uninstall         # unregister and remove installed file
 
 ## The AutoGAD menu
 
-Ribbon tab **AutoGAD** (also the pull-down menu and the buttons in the palette's top bar):
+The **AutoGAD** ribbon and pull-down menu share these commands. The chat palette also has
+Settings, Memory and Reset buttons.
 
 | Item | Command | Does |
 |---|---|---|
 | Chat | `AUTOGAD` | Show the dockable chat palette |
-| Trace | `AUTOGADTRACE` | Image → polylines with a live preview (local), or send the image to the AI to be redrawn |
-| Settings | `AUTOGADSET` | Model, base URL, model price, effort (`low`…`max`), max output tokens, refusal fallback, auto-approve, local MCP server |
+| Settings | `AUTOGADSET` | Model, base URL, model price, effort (`low`…`max`), max output tokens, refusal fallback, auto-approve, local MCP server, visual editing |
 | Memory | `AUTOGADMEM` | What AutoGAD remembers about this drawing and about you; delete / clear; clear chat history |
-| Claude Code | `AUTOGADMCP` | Status of the local MCP server and the one-line command that registers it in Claude Code (copied to the clipboard) |
 | Reset | `AUTOGADRESET` | Forget the current chat and re-read the drawing on the next question |
 
-Plus, command line only: `AUTOGADMEMCLEAR` (erase notes: drawing / user / both), `AUTOGADVER`
+The command line also offers `AUTOGADTRACE` (trace an image with a live preview),
+`AUTOGADMCP` (show server status and copy the Claude Code registration command),
+`AUTOGADMEMCLEAR` (erase drawing notes, user notes or both), `AUTOGADVER`
 (version, load path, key status, settings — ask for this in bug reports), `AUTOGADCFG` (open
 `config.json` in Notepad), `GADEXPORT` (full drawing → JSON dump).
 
@@ -150,7 +151,7 @@ message; they are downscaled to 1568 px before sending). What happens next depen
   (auto / sketch / edges modes, Otsu thresholding, skeletonisation, Douglas-Peucker simplification),
   scaled to the width you give; the AI can then clean up, dimension or annotate the result.
 
-The same tracer is available without the AI: **AutoGAD → Trace** shows a live preview while you tune
+The `AUTOGADTRACE` command shows a live preview while you tune
 the mode, threshold, blur, simplification and minimum length, then inserts the polylines at a picked
 point on a layer of your choice - or sends the image plus a prompt to the chat. Older images are
 dropped from the conversation after two further image turns to save tokens; `list_images` /
@@ -260,7 +261,7 @@ effect on the next question — no AutoCAD restart. DPAPI ties the blob to your 
   proxy that drops silent connections, and a slow local model may take as long as it keeps producing
   (only 10 minutes of silence end a request). A server that refuses streaming is retried without it;
   set `false` (config file only) to always ask for the reply in one piece.
-- **mcp / mcpPort / mcpToken** — the local MCP server for Claude Code (see below); the token is
+- **mcp / mcpPort / mcpToken** — the local MCP server for external agents (see below). The token is
   generated on first run and is the only secret a client needs.
 
 ## Memory
@@ -276,12 +277,13 @@ per note, identical text updates the existing note.
 
 AutoGAD can also be driven from outside AutoCAD: it runs a local **MCP server** (Model Context
 Protocol, Streamable HTTP transport) that exposes every chat tool plus `list_drawings`,
-`open_drawing` and `save_drawing`. Claude Code in a terminal can then draw, query, build tables and
+`open_drawing` and `save_drawing`. A compatible MCP client can then draw, query, build tables and
 save `.dwg`/`.dxf` in the AutoCAD that is running on the same PC, and verify what it produced.
 
 1. **Settings → Local MCP server** (or `"mcp": true` in `config.json`), save. The command line
    prints `MCP server listening on http://127.0.0.1:7711/mcp`.
-2. Run **AutoGAD → Claude Code** (`AUTOGADMCP`). It prints and copies the registration line:
+2. In your MCP client, use the displayed URL and the `mcpToken` from `config.json` as the bearer token.
+   For Claude Code, type `AUTOGADMCP` at the AutoCAD command line to print and copy the registration command.
    ```
    claude mcp add --transport http autogad http://127.0.0.1:7711/mcp --header "Authorization: Bearer <token>"
    ```
@@ -290,7 +292,64 @@ save `.dwg`/`.dxf` in the AutoCAD that is running on the same PC, and verify wha
    AutoCAD and list its layers"* or *"draw a 6 × 4 m room with a door on the active drawing, then
    save it as room.dxf"*. The tools act on the **active** drawing of the running AutoCAD.
 
-What applies:
+### Visual editing
+
+**On by default.** To turn it off, open **Settings** (`AUTOGADSET`), clear
+**Visual editing** under **Local MCP server** and save. AutoGAD respects a saved
+`visualEditing` value when upgrading. It tells new MCP clients during connection
+and reminds connected clients in tool replies while the option is on.
+
+The pointer visits objects returned by `query_entities` and `get_selection` at about
+95 ms per object, plus processing time. Use `handle` to inspect one object or filter
+by layer or type. Visual queries return up to 48 objects per page. Pass `next_offset`
+back as `offset` to continue. Selection reads keep their 200-object limit.
+
+For `draw` and `modify`, AutoGAD asks agents to work one object at a time. If an agent
+still sends several objects together, AutoGAD commits each entity or handle separately
+with about 145 ms between steps. Requests over 48 are refused before editing.
+Approval still covers the submitted request. Switching drawings or turning the option
+off stops subsequent steps. **Completed changes remain** and may require multiple Undos.
+
+For a change like “make the furniture blue”, the agent is asked to use individual
+object colors. Changing a layer itself updates all inheriting objects together.
+AutoGAD can trace the layer's members afterward, using block bounds for furniture.
+Native commands, global replacements and specialized tools such as image tracing
+retain their own transaction behavior. Edits outside AutoGAD's MCP server have no
+agent pointer.
+
+### Working with multiple agents
+
+Connect each agent to the same local MCP server. As soon as an authenticated client initializes
+a session, a **Connected** badge shows its name and color, even before a drawing is open.
+With a drawing open, the AutoCAD command line also logs the connection. The waiting notice
+clears on the first tool call, session close or after two minutes. This timeout only clears the
+notice. It leaves the session available. Clients that skip initialization appear on their first call.
+
+Each agent has a colored pointer in the drawing. Watch it follow lines, polyline segments,
+arcs and circles, or point to a text edit, block or table. Its label shows the agent, object
+type, handle and position in the batch. The overlay leaves the mouse free and works with the
+chat palette closed. It adds no drawing objects.
+
+With visual editing off, AutoGAD requests intermediate redraws as it writes. After the batch commits, the pointer
+traces the captured geometry in order, even when AutoCAD displayed the whole batch at once.
+The agent can keep working during playback. Large batches play faster and may skip details.
+Native commands show a trace of surviving objects detected after a successful command.
+Switching drawings clears the pointers. The upper-left badges still show connections,
+queued tasks, off-screen work and results. Results disappear after 12 seconds.
+
+Separate MCP sessions get distinct colors automatically, even for two copies of Codex.
+If agents share a connection, give each one a short, consistent `agent_name` on every tool call,
+such as `Walls` and `Lighting`. Clients can also send the `X-AutoGAD-Agent` HTTP header.
+The tool argument takes precedence. Unnamed clients without a session share a single badge.
+Names are supplied by clients and are only display labels. Check the actual edit in the approval dialog.
+
+Agents can plan and send requests in parallel. AutoCAD runs tools in order on its main thread,
+with room for eight calls including the active one. Give agents separate tasks and check current
+geometry before editing the same objects. Each call sees the changes made by earlier calls.
+The queue provides no object reservations or conflict resolution.
+
+### Connection and execution details
+
 - **Loopback only, token required.** The server binds to 127.0.0.1, every request must carry the
   bearer token from `config.json` (`mcpToken`, generated on first run), and requests with an
   `Origin` header are refused, so a web page cannot reach it. Delete `mcpToken` from the file to
@@ -298,12 +357,17 @@ What applies:
 - **The same confirmation setting.** Write tools, including `save_drawing`, pop *AutoGAD wants to: …*
   unless Auto-approve is on; a declined call returns *User declined* to the client.
   Every call is logged on the command line (`AutoGAD MCP: draw ok (120 ms)`).
-- **One thing at a time.** Calls execute on AutoCAD's main thread. Concurrent calls are refused
-  immediately, never left in a queue. Dispatch has a 10-second start deadline; an expired call
-  cannot execute later. An already executing tool retains its lock until completion. While a
-  chat turn runs in the palette, calls from outside are refused with an error, and vice versa.
+- **Drawing changes.** A queued edit is rejected if the active drawing differs when it starts.
+  After a switch, check `list_drawings` or `get_context` before editing. The server remembers
+  the last drawing for up to eight recent agent identities. Opening a file changes the active
+  drawing for everyone.
+- **Queue limits.** A full queue rejects new calls. Each call has 10 seconds to start, including
+  time spent waiting for other agents. Expired calls cannot start later. Session clients can
+  cancel queued requests with `notifications/cancelled`. A running tool keeps its turn through
+  confirmation and completion. Palette chat and MCP tools still exclude each other.
 - **Diagnostics without the UI thread.** The authenticated JSON-RPC method `autogad/status`
-  returns the plugin version, active tool, elapsed milliseconds and whether dispatch is pending.
+  returns the plugin version, active agent and tool, queue count, elapsed milliseconds and
+  whether dispatch is pending.
   After a client timeout, inspect this status and the drawing before repeating a write.
 - **Memory is shared** with the chat: `remember` / `forget` from Claude Code write the same notes.
 - `mcpPort` in `config.json` changes the port (default 7711); if it is busy the command line says so
@@ -311,8 +375,10 @@ What applies:
 
 The server is written by hand on a `TcpListener` (`McpServer.cs`): `HttpListener` would need a URL
 reservation and the official MCP SDK would pull the ASP.NET hosting stack into the AutoCAD process.
-It answers `initialize`, `ping`, `tools/list` and `tools/call` with plain JSON (no SSE, no sessions,
-no batches), which is all Claude Code needs.
+It answers `initialize`, `ping`, `tools/list` and `tools/call` with plain JSON (no SSE or batches).
+Clients should return the [MCP session ID](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management)
+from `initialize` in the `Mcp-Session-Id` header. HTTP DELETE ends a session. Reinitialize after
+an expired session returns HTTP 404. Direct requests without a session are still supported.
 
 ## Chat history
 

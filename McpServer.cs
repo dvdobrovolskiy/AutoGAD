@@ -21,9 +21,9 @@ using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 namespace AutoGAD
 {
     /// <summary>
-    /// Local MCP server: lets Claude Code (or any MCP client) drive the running AutoCAD through the same
+    /// Local MCP server: lets MCP clients drive the running AutoCAD through the same
     /// tools the chat uses, plus open / save / list drawings. Speaks the Streamable HTTP transport
-    /// (JSON-RPC 2.0 over POST, plain JSON replies, no sessions) on 127.0.0.1 only, behind a bearer token
+    /// (JSON-RPC 2.0 over POST, plain JSON replies, optional sessions) on 127.0.0.1 only, behind a bearer token
     /// that lives in config.json. One tool call runs at a time, always on AutoCAD's main thread, and the
     /// write tools still show the confirmation dialog unless auto-approve is on. Hand-written on a
     /// TcpListener on purpose: HttpListener needs a URL reservation, and the official MCP SDK would drag
@@ -51,12 +51,10 @@ namespace AutoGAD
         private static TcpListener _listener;
         private static CancellationTokenSource _cts;
         private static JsonArray _tools;
-        private static readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
-        private static int _inFlight;
         private static string _token;
-        private static string _activeTool;
-        private static long _activeSince;
-        private static McpDispatch _pending;
+        private static readonly McpActivity Activity = new(Wake);
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Document, object> Drawings = new();
+        private static readonly ActivityOverlay Overlay = new(Activity);
 
         /// <summary>Port the server listens on, or 0 when stopped.</summary>
         public static int Port { get; private set; }
@@ -64,10 +62,21 @@ namespace AutoGAD
         /// <summary>Why the last Start failed (port busy, ...), or null.</summary>
         public static string LastError { get; private set; }
 
-        /// <summary>Set by the chat while a turn runs: tool calls from outside are refused meanwhile.</summary>
-        public static volatile bool ChatBusy;
-        /// <summary>True while a tool call from a client is executing (the chat waits for it).</summary>
-        public static bool CallInFlight => Volatile.Read(ref _inFlight) > 0;
+        public static bool CallInFlight => Activity.Busy;
+        internal static bool TryStartChat() => Activity.TryStartChat();
+        internal static void EndChat() => Activity.EndChat();
+        internal static string ActiveAgent => Activity.ActiveBadge?.Agent;
+        private static volatile bool _visualEditing;
+        internal static bool VisualEditing => _visualEditing && Running && Activity.ActiveBadge != null;
+        internal static Task RunSteps(Document doc, int count, int delay, Func<int, Task> step)
+        {
+            var stop = _cts?.Token ?? new CancellationToken(canceled: true);
+            return VisualSteps.Run(count, delay, action => _ui.BeginInvoke(action),
+                () => VisualEditing && ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument), step, stop);
+        }
+        internal static DrawingProgress Progress(Document doc) =>
+            Running && Activity.ActiveBadge is { } badge && Activity.Drawing == Identity(doc)
+                ? new DrawingProgress(doc, badge, Overlay) : null;
 
         /// <summary>Must run once on AutoCAD's main thread before Start: creates the marshalling window.</summary>
         public static void Init()
@@ -76,14 +85,43 @@ namespace AutoGAD
             _ui = new System.Windows.Forms.Control();
             var _ = _ui.Handle;   // forces the handle on this (the main) thread
             AcApp.Idle += OnIdle;
+            AcApp.DocumentManager.DocumentActivated += (s, e) => Activity.Drawing = Identity(e.Document);
+            AcApp.DocumentManager.DocumentToBeDestroyed += (s, e) =>
+            {
+                if (Activity.Drawing == Identity(e.Document)) Activity.Drawing = null;
+            };
+            RefreshDrawing();
         }
 
-        private static void OnIdle(object sender, EventArgs e) => _pending?.TryStart();
+        private static object Identity(Document doc) => doc == null ? null : Drawings.GetOrCreateValue(doc);
+        private static void RefreshDrawing()
+        {
+            try { Activity.Drawing = Identity(AcApp.DocumentManager.MdiActiveDocument); }
+            catch { Activity.Drawing = null; }
+        }
+
+        private static void OnIdle(object sender, EventArgs e)
+        {
+            if (Activity.Busy) Pump();
+        }
+
+        private static void Wake()
+        {
+            try { _ui.BeginInvoke(new Action(Pump)); }
+            catch { /* Idle can still dispatch, otherwise the start deadline applies. */ }
+        }
+
+        private static void Pump()
+        {
+            RefreshDrawing();
+            Activity.Pump();
+        }
 
         /// <summary>Start, stop or restart to match the saved settings.</summary>
         public static void Apply(Config cfg)
         {
             if (cfg == null) return;
+            _visualEditing = cfg.VisualEditing;
             Approval.Configured = cfg.AutoApprove;   // the chat does the same when it opens; a server call may come first
             if (!cfg.Mcp) { Stop(); return; }
             if (Running && Port == cfg.McpPort && _token == cfg.McpToken) return;
@@ -107,7 +145,7 @@ namespace AutoGAD
                 Port = port;
                 _cts = new CancellationTokenSource();
                 var ct = _cts.Token;
-                Task.Run(() => AcceptLoop(l, ct));
+                Task.Run(() => AcceptLoop(l, new McpSessions(Activity), ct));
                 Log("MCP server listening on http://127.0.0.1:" + port + Endpoint + " (AUTOGADMCP for the Claude Code command).");
             }
             catch (Exception ex)
@@ -123,9 +161,10 @@ namespace AutoGAD
             var l = _listener;
             if (l == null) return;
             _listener = null; Port = 0;
-            _pending?.CancelBeforeStart("MCP server stopped before the tool started; no tool was executed.");
             try { _cts?.Cancel(); } catch { }
             try { l.Stop(); } catch { }
+            Activity.ClearConnections();
+            Overlay.Stop();
             _cts = null;
         }
 
@@ -138,7 +177,7 @@ namespace AutoGAD
 
         // ---------------------------------------------------------------- HTTP
 
-        private static async Task AcceptLoop(TcpListener l, CancellationToken ct)
+        private static async Task AcceptLoop(TcpListener l, McpSessions sessions, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
@@ -147,7 +186,7 @@ namespace AutoGAD
                 catch (OperationCanceledException) { break; }
                 catch (ObjectDisposedException) { break; }
                 catch (SocketException) { if (ct.IsCancellationRequested) break; continue; }
-                _ = Task.Run(() => Handle(c));
+                _ = Task.Run(() => Handle(c, sessions, ct));
             }
         }
 
@@ -159,7 +198,7 @@ namespace AutoGAD
             public string Header(string n) => Headers.TryGetValue(n, out var v) ? v : null;
         }
 
-        private static async Task Handle(TcpClient client)
+        private static async Task Handle(TcpClient client, McpSessions sessions, CancellationToken stop)
         {
             using (client)
             using (var cts = new CancellationTokenSource(IoTimeout))
@@ -172,7 +211,7 @@ namespace AutoGAD
                     if (req == null) { await Write(s, 400, "text/plain", "bad request", null, cts.Token); return; }
 
                     // The tool call itself may wait for the user (confirmation dialog), so no I/O timeout applies to it.
-                    var (code, type, body, extra) = await Route(req);
+                    var (code, type, body, extra) = await Route(req, sessions, stop);
                     using (var wcts = new CancellationTokenSource(IoTimeout))
                         await Write(s, code, type, body, extra, wcts.Token);
                 }
@@ -316,7 +355,7 @@ namespace AutoGAD
 
         // ---------------------------------------------------------------- routing + JSON-RPC
 
-        private static async Task<(int code, string type, string body, string extra)> Route(Request req)
+        private static async Task<(int code, string type, string body, string extra)> Route(Request req, McpSessions sessions, CancellationToken stop)
         {
             string path = req.Path.Split('?')[0].TrimEnd('/');
             if (!string.Equals(path, Endpoint, StringComparison.Ordinal))
@@ -328,10 +367,16 @@ namespace AutoGAD
             if (!Authorized(req.Header("Authorization")))
                 return (401, "text/plain", "missing or wrong bearer token (see AUTOGADMCP in AutoCAD)", "WWW-Authenticate: Bearer\r\n");
 
+            string session = req.Header("Mcp-Session-Id");
+            if (!sessions.Lookup(session, out string client))
+                return (404, "text/plain", "MCP session expired. Initialize again.", null);
+
             switch (req.Method)
             {
                 case "POST": break;
-                case "DELETE": return (200, "text/plain", "", null);                 // no sessions: nothing to end
+                case "DELETE":
+                    if (session != null) sessions.End(session);
+                    return (200, "text/plain", "", null);
                 case "GET": return (405, "text/plain", "no server-initiated stream", "Allow: POST, DELETE\r\n");
                 default: return (405, "text/plain", "", "Allow: POST, DELETE\r\n");
             }
@@ -344,11 +389,26 @@ namespace AutoGAD
             if (msg == null)
                 return (200, "application/json", Error(null, -32600, node is JsonArray ? "batches are not supported" : "invalid request").ToJsonString(), null);
 
-            // notifications and client responses get no body
-            if (msg["id"] == null || msg["method"] == null) return (202, "text/plain", "", null);
+            var prm = msg["params"] as JsonObject;
+            string method = Str(msg, "method");
+            if (msg["id"] == null || method == null)
+            {
+                if (method == "notifications/cancelled" && prm?["requestId"] != null)
+                    Activity.Cancel(session, prm["requestId"].ToJsonString());
+                return (202, "text/plain", "", null);
+            }
 
-            var resp = await Dispatch(msg);
-            return (200, "application/json", resp.ToJsonString(), null);
+            var resp = await Dispatch(msg, session, client, req.Header("X-AutoGAD-Agent"), stop);
+            string extra = null;
+            if (method == "initialize" && !stop.IsCancellationRequested)
+            {
+                string key = sessions.Start(Str(prm?["clientInfo"] as JsonObject, "name"),
+                    req.Header("X-AutoGAD-Agent"), out string agent);
+                if (stop.IsCancellationRequested) sessions.End(key);
+                else Log("MCP: " + agent + " connected.", stop, showConnection: true);
+                extra = "Mcp-Session-Id: " + key + "\r\n";
+            }
+            return (200, "application/json", resp.ToJsonString(), extra);
         }
 
         private static bool Authorized(string header)
@@ -376,7 +436,7 @@ namespace AutoGAD
             ["result"] = result
         };
 
-        private static async Task<JsonObject> Dispatch(JsonObject msg)
+        private static async Task<JsonObject> Dispatch(JsonObject msg, string session, string client, string label, CancellationToken stop)
         {
             var id = msg["id"];
             string method = null;
@@ -391,25 +451,28 @@ namespace AutoGAD
                         ["protocolVersion"] = ProtocolVersion,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
                         ["serverInfo"] = new JsonObject { ["name"] = "AutoGAD", ["version"] = Config.Version },
-                        ["instructions"] = Instructions
+                        ["instructions"] = _visualEditing ? Instructions + " " + VisualSteps.Guidance : Instructions
                     });
 
                 case "ping":
                     return Result(id, new JsonObject());
 
                 case "autogad/status":
-                    return Result(id, new JsonObject {
-                        ["version"] = Config.Version, ["chat_busy"] = ChatBusy,
-                        ["call_in_flight"] = CallInFlight, ["active_tool"] = _activeTool,
-                        ["waiting_for_main_thread"] = _pending?.Pending ?? false,
-                        ["elapsed_ms"] = CallInFlight ? Environment.TickCount64 - Interlocked.Read(ref _activeSince) : 0
-                    });
+                    var status = Activity.Status();
+                    status["version"] = Config.Version;
+                    status["visual_editing"] = _visualEditing;
+                    return Result(id, status);
 
                 case "tools/list":
-                    return Result(id, new JsonObject { ["tools"] = _tools.DeepClone() });
+                    var tools = _tools.DeepClone();
+                    if (_visualEditing)
+                        foreach (var t in tools.AsArray())
+                            if ((string)t["name"] is "draw" or "modify" or "query_entities" or "get_selection" or "run_command" or "set_layer_state")
+                                t["description"] = VisualSteps.Guidance + " " + (string)t["description"];
+                    return Result(id, new JsonObject { ["tools"] = tools });
 
                 case "tools/call":
-                    return await CallTool(id, prm);
+                    return await CallTool(id, prm, session, client, label, stop);
 
                 default:
                     return Error(id, -32601, "method not found: " + method);
@@ -421,48 +484,32 @@ namespace AutoGAD
             "Start with list_drawings / get_context to see what is open and the drawing's units, layers and extents. " +
             "Coordinates are drawing units (INSUNITS in the context). Write tools (draw, modify, create_text, create_table, " +
             "edit_table, save_drawing, ...) show the user a confirmation dialog inside AutoCAD unless auto-approve is on; " +
-            "a declined call returns 'User declined'. Only one call runs at a time, and calls are refused while the " +
+            "a declined call returns 'User declined'. Agents may submit calls concurrently. AutoCAD runs them in order. " +
+            "When sharing a connection, pass a distinct, consistent agent_name on each tool call. " +
+            "Check the active drawing before editing. Calls are refused while the " +
             "user is chatting with AutoGAD in AutoCAD. Verify what you drew with query_entities. To hand a file back, " +
             "save_drawing writes .dwg or .dxf; open_drawing opens one (a .dxf you generated, for instance).";
 
-        private static async Task<JsonObject> CallTool(JsonNode id, JsonObject prm)
+        private static async Task<JsonObject> CallTool(JsonNode id, JsonObject prm, string session, string client, string label, CancellationToken stop)
         {
             string name = null;
             try { name = prm["name"]?.GetValue<string>(); } catch { }
             if (string.IsNullOrEmpty(name) || !Known(name)) return Error(id, -32602, "unknown tool: " + name);
             var args = prm["arguments"] as JsonObject ?? new JsonObject();
 
-            if (ChatBusy)
-                return ToolResult(id, "Error: AutoGAD is answering a question in the AutoCAD chat - retry when that turn finishes.", true);
-
-            // Do not accumulate stale requests behind a hung tool. In particular, a
-            // client timeout must not leave a write queued for surprising execution later.
-            if (!await _gate.WaitAsync(0))
-                return ToolResult(id, "Error: another MCP call is in progress (" + _activeTool + "). No tool was queued. Check autogad/status before retrying.", true);
-            Interlocked.Increment(ref _inFlight);
-            _activeTool = name;
-            Interlocked.Exchange(ref _activeSince, Environment.TickCount64);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             string text; bool err;
             try
             {
-                if (ChatBusy) { text = "Error: AutoGAD chat is busy - retry later."; err = true; }
-                else
-                {
-                    var input = (JsonObject)args.DeepClone();
-                    text = await RunOnMain(() => Execute(name, input));
-                    err = ToolErrors.IsFailure(text);
-                    if (text != null && text.Length > MaxResultChars)
-                        text = text.Substring(0, MaxResultChars) + "\n…[truncated: result too large; ask for a narrower query]";
-                }
+                if (args.Remove("agent_name", out var value) && value is JsonValue v && v.TryGetValue<string>(out var alias))
+                    label = alias;
+                text = await Activity.Run(session, id.ToJsonString(), client, label, name, () => Execute(name, args), stop,
+                    target: name == "modify" ? Str(args, "handles") : name == "set_text" ? Str(args, "handle") : null);
+                err = ToolErrors.IsFailure(text);
+                if (text != null && text.Length > MaxResultChars)
+                    text = text.Substring(0, MaxResultChars) + "\n…[truncated: result too large; ask for a narrower query]";
             }
             catch (Exception ex) { text = "Error: " + ex.Message; err = true; }
-            finally
-            {
-                _activeTool = null;
-                Interlocked.Decrement(ref _inFlight);
-                _gate.Release();
-            }
 
             long ms = clock.ElapsedMilliseconds;
             Log("MCP: " + name + (err ? " failed" : " ok") + " (" + ms + " ms)");
@@ -477,6 +524,9 @@ namespace AutoGAD
                 ["content"] = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = text } }
             };
             if (isError) r["isError"] = true;
+            // Include the current preference for agents that cached initialize and tools/list.
+            if (_visualEditing)
+                r["content"].AsArray().Add(new JsonObject { ["type"] = "text", ["text"] = VisualSteps.Guidance });
             return Result(id, r);
         }
 
@@ -489,36 +539,15 @@ namespace AutoGAD
 
         // ---------------------------------------------------------------- main-thread execution
 
-        /// <summary>Run work on AutoCAD's main thread (application context) and hand the result back to the socket thread.</summary>
-        private static async Task<string> RunOnMain(Func<Task<string>> work)
-        {
-            var item = new McpDispatch(work);
-            _pending = item;
-            // Idle is the native AutoCAD entry point. BeginInvoke also wakes idle
-            // sessions; the atomic state ensures the two entry points cannot run twice.
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var registration = deadline.Token.Register(() => item.CancelBeforeStart(
-                "AutoCAD did not dispatch the tool within 10 seconds. No tool was executed; inspect autogad/status."));
-            try
-            {
-                if (_ui == null || _ui.IsDisposed)
-                    item.CancelBeforeStart("MCP main-thread dispatcher is unavailable. No tool was executed.");
-                else
-                {
-                    try { _ui.BeginInvoke(new Action(item.TryStart)); }
-                    catch (Exception ex) { item.CancelBeforeStart("MCP dispatch failed before execution: " + ex.Message); }
-                }
-                return await item.Completion;
-            }
-            finally { if (ReferenceEquals(_pending, item)) _pending = null; }
-        }
-
         private static async Task<string> Execute(string name, JsonObject input)
         {
+            Overlay.ShowActivity();
             switch (name)
             {
                 case "list_drawings": return ListDrawings();
-                case "open_drawing": return OpenDrawing(input);
+                case "open_drawing":
+                    try { return OpenDrawing(input); }
+                    finally { RefreshDrawing(); }
             }
             var doc = AcApp.DocumentManager.MdiActiveDocument;
             if (doc == null) return "Error: no drawing is open in AutoCAD - call open_drawing (or start a new drawing) first.";
@@ -622,11 +651,15 @@ namespace AutoGAD
         private static JsonObject ToMcp(JsonObject t)
         {
             string name = (string)t["name"];
+            var schema = (JsonObject)t["input_schema"].DeepClone();
+            schema["properties"]["agent_name"] = new JsonObject {
+                ["type"] = "string", ["description"] = "Optional short, stable display name for your agent on the drawing."
+            };
             return new JsonObject
             {
                 ["name"] = name,
                 ["description"] = (string)t["description"],
-                ["inputSchema"] = t["input_schema"]?.DeepClone() ?? new JsonObject { ["type"] = "object" },
+                ["inputSchema"] = schema,
                 ["annotations"] = new JsonObject
                 {
                     ["readOnlyHint"] = ReadOnlyTools.Contains(name),
@@ -645,14 +678,20 @@ namespace AutoGAD
         }
 
         /// <summary>One line on the AutoCAD command line, from any thread.</summary>
-        private static void Log(string text)
+        private static void Log(string text, CancellationToken stop = default, bool showConnection = false)
         {
             try
             {
                 if (_ui == null || _ui.IsDisposed) return;
                 _ui.BeginInvoke(new Action(() =>
                 {
-                    try { AcApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage("\nAutoGAD " + text + "\n"); } catch { }
+                    if (stop.IsCancellationRequested) return;
+                    try
+                    {
+                        if (showConnection) Overlay.ShowActivity();
+                        AcApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage("\nAutoGAD " + text + "\n");
+                    }
+                    catch { }
                 }));
             }
             catch { }

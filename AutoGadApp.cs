@@ -119,8 +119,8 @@ namespace AutoGAD
             var cfg = Config.Load();
             ed?.WriteMessage("\nAutoGAD: " + cfg.ProviderLabel + " · " + cfg.Model + " · effort " + cfg.Effort + " · max " + cfg.MaxTokens +
                              " tokens · fallback " + (cfg.Fallbacks ? "on" : "off") + " · auto-approve " + (cfg.AutoApprove ? "on" : "off") +
-                             " · MCP server " + (cfg.Mcp ? "on" : "off") + ".");
-            McpServer.Apply(cfg);
+                             " · MCP server " + (cfg.Mcp ? "on" : "off") +
+                             " · visual editing " + (cfg.VisualEditing ? "on" : "off") + ".");
             if (cfg.Mcp && !McpServer.Running)
                 ed?.WriteMessage("\nAutoGAD: the MCP server did not start: " + McpServer.LastError);
         }

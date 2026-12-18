@@ -19,8 +19,8 @@ using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 namespace AutoGAD
 {
     /// <summary>
-    /// Geometry creation and editing for the agent: <c>draw</c> (a batch of entities in one confirmed
-    /// transaction), <c>modify</c> (move / copy / rotate / scale / mirror / offset / erase / properties by
+    /// Geometry creation and editing for the agent: <c>draw</c> (one confirmation per request
+    /// with optional per-object commits), <c>modify</c> (move / copy / rotate / scale / mirror / offset / erase / properties by
     /// handle), <c>define_block</c>, <c>get_selection</c> and <c>trace_image</c> (raster → polylines through
     /// <see cref="Raster"/>). Coordinates are WCS model-space, 2D (z = 0), angles in degrees.
     /// </summary>
@@ -33,7 +33,7 @@ namespace AutoGAD
                 ["name"] = "draw",
                 ["description"] =
                     "Create geometry in model space - the way to DRAW from a description or from an image you were shown. " +
-                    "One call, one confirmation, any number of entities. Coordinates are WCS drawing units (check INSUNITS in the " +
+                    "One confirmation per request. Coordinates are WCS drawing units (check INSUNITS in the " +
                     "context), angles in degrees counter-clockwise. Entity types and their fields:\n" +
                     "line {x1,y1,x2,y2} · polyline {points:[[x,y] or [x,y,bulge]...], closed, width} · rectangle {x,y,w,h} " +
                     "(x,y = lower-left; negative w/h allowed) · circle {x,y,r} · arc {x,y,r,start,end} (degrees, CCW) · " +
@@ -72,7 +72,7 @@ namespace AutoGAD
                 "Edit existing entities by handle (from query_entities / get_selection / draw). action: move {dx,dy} · copy {dx,dy} · " +
                 "rotate {angle, x,y base} · scale {factor, x,y base} · mirror {x1,y1,x2,y2 mirror line, keep (default true)} · " +
                 "offset {distance; positive = to the left of the curve direction… try, then check} · erase · properties {layer, color, linetype}. " +
-                "Base point defaults to the centre of the selection's extents. One confirmation for the whole batch.",
+                "Base point defaults to the centre of the selection's extents. One confirmation per request.",
                 AgentTools.Props(
                     ("handles", "string", "Comma-separated entity handles."),
                     ("action", "string", "move | copy | rotate | scale | mirror | offset | erase | properties"),
@@ -141,7 +141,7 @@ namespace AutoGAD
                 case "draw": return await Draw(doc, input);
                 case "modify": return await Modify(doc, input);
                 case "define_block": return await DefineBlock(doc, input);
-                case "get_selection": return GetSelection(doc);
+                case "get_selection": return await GetSelection(doc);
                 case "trace_image": return await TraceImage(doc, input);
                 case "list_images": return ImageStore.List();
                 default: return "Error: unknown tool '" + name + "'";
@@ -150,16 +150,55 @@ namespace AutoGAD
 
         // ------------------------------------------------------------------ draw
 
+        private const string StepNotice = "Visual editing commits one object at a time. Completed changes remain if interrupted.";
+
+        private static async Task<string> ApplyEdits(Document doc, bool visual, int count, Action<int> change)
+        {
+            async Task Step(int index)
+            {
+                Exception failure = null;
+                await AcApp.DocumentManager.ExecuteInCommandContextAsync(o =>
+                {
+                    // Never let an exception escape the native command callback.
+                    try
+                    {
+                        if (!ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument) ||
+                            (visual && !McpServer.VisualEditing))
+                            throw new InvalidOperationException("The drawing or visual editing setting changed.");
+                        change(index);
+                    }
+                    catch (Exception ex) { failure = ex; }
+                    return Task.CompletedTask;
+                }, null);
+                if (failure != null) throw failure;
+            }
+
+            try
+            {
+                if (visual) await McpServer.RunSteps(doc, count, VisualSteps.EditMs, Step);
+                else await Step(0);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return "Error: " + ex.Message + (visual ?
+                    " Visual editing stopped. Earlier changes may be committed. Check the drawing before retrying." : "");
+            }
+        }
+
         private static async Task<string> Draw(Document doc, JsonObject input)
         {
             var ents = input["entities"] as JsonArray;
             if (ents == null || ents.Count == 0) return "Error: 'entities' is empty.";
+            bool visual = McpServer.VisualEditing;
+            if (visual && VisualSteps.SizeError(ents.Count) is string limit) return limit;
             if (ents.Count > 5000) return "Error: too many entities in one call (max 5000) - split the batch.";
 
             var counts = new Dictionary<string, int>();
             foreach (var n in ents) CadJson.Bump(counts, (S(n as JsonObject, "type") ?? "?").ToLowerInvariant());
             string summary = S(input, "summary");
             var detail = new StringBuilder();
+            if (visual && ents.Count > 1) detail.AppendLine(StepNotice);
             if (summary != null) detail.AppendLine(summary).AppendLine();
             detail.AppendLine(ents.Count + " entit" + (ents.Count == 1 ? "y" : "ies") + ": " + string.Join(", ", counts.Select(kv => kv.Value + " " + kv.Key)));
             var layers = ents.Select(n => S(n as JsonObject, "layer")).Where(l => l != null).Distinct().ToList();
@@ -169,44 +208,45 @@ namespace AutoGAD
                 return "User declined the drawing. Ask what they would like changed.";
 
             bool? zoom = input["zoom"] == null ? (bool?)null : B(input, "zoom", false);
-            string result = null;
-            await AcApp.DocumentManager.ExecuteInCommandContextAsync(async (o) =>
+            var handles = new List<string>();
+            var errors = new List<string>();
+            bool wasEmpty = false;
+            string failure = await ApplyEdits(doc, visual, ents.Count, index =>
             {
-                try
+                var db = doc.Database;
+                var progress = McpServer.Progress(doc);
+                using (var tr = db.TransactionManager.StartTransaction())
                 {
-                    var db = doc.Database;
-                    var handles = new List<string>(); var errors = new List<string>();
-                    bool wasEmpty;
-                    using (var tr = db.TransactionManager.StartTransaction())
+                    var ms = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForWrite);
+                    if (index == 0)
                     {
-                        var ms = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForWrite);
                         wasEmpty = !ms.Cast<ObjectId>().Any();
                         foreach (var ln in input["layers"] as JsonArray ?? new JsonArray())
                         {
                             var lo = ln as JsonObject;
                             EnsureLayer(db, tr, S(lo, "name"), S(lo, "color"), S(lo, "linetype"));
                         }
-                        CreateEntities(ents, ms, tr, db, handles, errors);
-                        tr.Commit();
                     }
-                    if (zoom ?? wasEmpty) { try { doc.Editor.Command("_.ZOOM", "_E"); } catch { } }
-                    doc.Editor.Regen();
-                    var sb = new StringBuilder();
-                    sb.Append("Created ").Append(handles.Count).Append(" entit").Append(handles.Count == 1 ? "y" : "ies");
-                    if (handles.Count > 0) sb.Append(": handles ").Append(string.Join(",", handles.Take(200))).Append(handles.Count > 200 ? ",…" : "");
-                    if (errors.Count > 0) sb.Append("\nErrors (").Append(errors.Count).Append("): ").Append(string.Join("; ", errors.Take(20)));
-                    result = sb.ToString();
+                    CreateEntities(visual ? new[] { ents[index] } : ents, ms, tr, db, handles, errors, progress, index);
+                    tr.Commit();
                 }
-                catch (Exception ex) { result = "Error: " + ex.Message; }
-                await Task.Yield();
-            }, null);
-            return result;
+                if (zoom ?? wasEmpty) { try { doc.Editor.Command("_.ZOOM", "_E"); } catch { } }
+                if (!visual || index + 1 == ents.Count) doc.Editor.Regen();
+                else doc.Editor.UpdateScreen();
+                progress?.Show(visual ? VisualSteps.EditMs : 0, index, ents.Count);
+            });
+            if (failure != null) return failure;
+            var sb = new StringBuilder();
+            sb.Append("Created ").Append(handles.Count).Append(" entit").Append(handles.Count == 1 ? "y" : "ies");
+            if (handles.Count > 0) sb.Append(": handles ").Append(string.Join(",", handles.Take(200))).Append(handles.Count > 200 ? ",…" : "");
+            if (errors.Count > 0) sb.Append("\nErrors (").Append(errors.Count).Append("): ").Append(string.Join("; ", errors.Take(20)));
+            return sb.ToString();
         }
 
         /// <summary>Create every entity of a draw batch inside <paramref name="owner"/>. Bad entities are reported, not fatal.</summary>
-        private static void CreateEntities(JsonArray ents, BlockTableRecord owner, Transaction tr, Database db, List<string> handles, List<string> errors)
+        private static void CreateEntities(IEnumerable<JsonNode> ents, BlockTableRecord owner, Transaction tr, Database db, List<string> handles, List<string> errors, DrawingProgress progress = null, int firstIndex = 0)
         {
-            int idx = 0;
+            int idx = firstIndex;
             foreach (var n in ents)
             {
                 idx++;
@@ -215,8 +255,8 @@ namespace AutoGAD
                 string type = (S(e, "type") ?? "").ToLowerInvariant().Replace("-", "_");
                 try
                 {
-                    if (type == "hatch") { CreateHatch(e, owner, tr, db, handles); continue; }
-                    if (type == "insert") { CreateInsert(e, owner, tr, db, handles); continue; }
+                    if (type == "hatch") { CreateHatch(e, owner, tr, db, handles, progress); continue; }
+                    if (type == "insert") { CreateInsert(e, owner, tr, db, handles, progress); continue; }
                     var ent = Build(type, e, db, tr);
                     if (ent == null) { errors.Add("#" + idx + ": unknown type '" + type + "'"); continue; }
                     ApplyCommon(ent, e, db, tr);
@@ -224,6 +264,7 @@ namespace AutoGAD
                     tr.AddNewlyCreatedDBObject(ent, true);
                     if (ent is DBText t && t.Justify != AttachmentPoint.BaseLeft) { try { t.AdjustAlignment(db); } catch { } }
                     handles.Add(ent.Handle.ToString());
+                    progress?.Add(ent);
                 }
                 catch (Exception ex) { errors.Add("#" + idx + " " + type + ": " + ex.Message); }
             }
@@ -362,7 +403,7 @@ namespace AutoGAD
             }
         }
 
-        private static void CreateHatch(JsonObject e, BlockTableRecord owner, Transaction tr, Database db, List<string> handles)
+        private static void CreateHatch(JsonObject e, BlockTableRecord owner, Transaction tr, Database db, List<string> handles, DrawingProgress progress)
         {
             var ids = new ObjectIdCollection();
             var temp = new List<ObjectId>();
@@ -398,9 +439,10 @@ namespace AutoGAD
             hatch.EvaluateHatch(true);
             handles.Add(hatch.Handle.ToString());
             foreach (var id in temp) { var obj = tr.GetObject(id, OpenMode.ForWrite); obj.Erase(); }
+            progress?.Add(hatch);
         }
 
-        private static void CreateInsert(JsonObject e, BlockTableRecord owner, Transaction tr, Database db, List<string> handles)
+        private static void CreateInsert(JsonObject e, BlockTableRecord owner, Transaction tr, Database db, List<string> handles, DrawingProgress progress)
         {
             string name = S(e, "block") ?? S(e, "name");
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("insert needs 'block'");
@@ -427,6 +469,7 @@ namespace AutoGAD
                 tr.AddNewlyCreatedDBObject(ar, true);
             }
             handles.Add(br.Handle.ToString());
+            progress?.Add(br);
         }
 
         private static void ApplyCommon(Entity ent, JsonObject e, Database db, Transaction tr)
@@ -486,103 +529,128 @@ namespace AutoGAD
             string action = (S(input, "action") ?? "").Trim().ToLowerInvariant();
             if (handles.Count == 0) return "Error: no handles.";
             if (action.Length == 0) return "Error: no action.";
+            bool visual = McpServer.VisualEditing;
+            if (visual && VisualSteps.SizeError(handles.Count) is string limit) return limit;
             if (!Approval.Confirm(action + " " + handles.Count + " entit" + (handles.Count == 1 ? "y" : "ies"),
+                                  (visual && handles.Count > 1 ? StepNotice + "\n" : "") +
                                   action + "\nhandles: " + string.Join(",", handles) + "\n" + Trunc(input.ToJsonString(), 2000)))
                 return "User declined the change.";
 
-            string result = null;
-            await AcApp.DocumentManager.ExecuteInCommandContextAsync(async (o) =>
+            var created = new List<string>();
+            var errors = new List<string>();
+            int done = 0;
+            Point3d? commonBase = null;
+            string failure = await ApplyEdits(doc, visual, handles.Count, index =>
             {
-                try
+                var db = doc.Database;
+                var progress = McpServer.Progress(doc);
+                using (var tr = db.TransactionManager.StartTransaction())
                 {
-                    var db = doc.Database;
-                    var created = new List<string>(); int done = 0; var errors = new List<string>();
-                    using (var tr = db.TransactionManager.StartTransaction())
+                    var ms = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForWrite);
+                    var ents = new List<Entity>();
+                    foreach (var h in visual ? handles.Skip(index).Take(1) : handles)
                     {
-                        var ms = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForWrite);
-                        var ents = new List<Entity>();
-                        foreach (var h in handles)
-                        {
-                            try { if (tr.GetObject(Handle(db, h), OpenMode.ForWrite) is Entity en) ents.Add(en); else errors.Add(h + ": not an entity"); }
-                            catch (Exception ex) { errors.Add(h + ": " + ex.Message); }
-                        }
-                        Point3d basePt;
-                        if (input["x"] != null && input["y"] != null) basePt = P(input, "x", "y");
+                        try { if (tr.GetObject(Handle(db, h), OpenMode.ForWrite) is Entity en) ents.Add(en); else errors.Add(h + ": not an entity"); }
+                        catch (Exception ex) { errors.Add(h + ": " + ex.Message); }
+                    }
+                    // Preserve the original selection centre across individual commits.
+                    if (commonBase == null && action is "rotate" or "scale")
+                    {
+                        if (input["x"] != null && input["y"] != null) commonBase = P(input, "x", "y");
                         else
                         {
                             var ext = new Extents3d(); bool any = false;
-                            foreach (var en in ents) { try { ext.AddExtents(en.GeometricExtents); any = true; } catch { } }
-                            basePt = any ? ext.MinPoint + (ext.MaxPoint - ext.MinPoint) * 0.5 : Point3d.Origin;
-                            basePt = new Point3d(basePt.X, basePt.Y, 0);
-                        }
-
-                        foreach (var en in ents)
-                        {
-                            try
+                            foreach (var h in handles)
                             {
-                                switch (action)
+                                try
                                 {
-                                    case "move":
-                                        en.TransformBy(Matrix3d.Displacement(new Vector3d(D(input, "dx") ?? 0, D(input, "dy") ?? 0, 0))); done++; break;
-                                    case "copy":
-                                    {
-                                        var c = (Entity)en.Clone();
-                                        c.TransformBy(Matrix3d.Displacement(new Vector3d(D(input, "dx") ?? 0, D(input, "dy") ?? 0, 0)));
-                                        ms.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true); created.Add(c.Handle.ToString()); done++; break;
-                                    }
-                                    case "rotate":
-                                        en.TransformBy(Matrix3d.Rotation(Rad(D(input, "angle") ?? 0), Vector3d.ZAxis, basePt)); done++; break;
-                                    case "scale":
-                                        en.TransformBy(Matrix3d.Scaling(D(input, "factor") ?? 1, basePt)); done++; break;
-                                    case "mirror":
-                                    {
-                                        var line = new Line3d(P(input, "x1", "y1"), P(input, "x2", "y2"));
-                                        var m = Matrix3d.Mirroring(line);
-                                        if (B(input, "keep", true))
-                                        {
-                                            var c = (Entity)en.Clone(); c.TransformBy(m);
-                                            ms.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true); created.Add(c.Handle.ToString());
-                                        }
-                                        else en.TransformBy(m);
-                                        done++; break;
-                                    }
-                                    case "offset":
-                                    {
-                                        if (!(en is Curve cv)) { errors.Add(en.Handle + ": not a curve"); break; }
-                                        foreach (DBObject ob in cv.GetOffsetCurves(D(input, "distance") ?? 1))
-                                        {
-                                            var c = (Entity)ob; ms.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true); created.Add(c.Handle.ToString());
-                                        }
-                                        done++; break;
-                                    }
-                                    case "erase":
-                                    case "delete":
-                                        en.Erase(); done++; break;
-                                    case "properties":
-                                    case "props":
-                                    {
-                                        string layer = S(input, "layer");
-                                        if (layer != null) { EnsureLayer(db, tr, layer, null, null); en.Layer = layer; }
-                                        string color = S(input, "color"); if (color != null) SetColor(en, color);
-                                        string lt = S(input, "linetype"); if (lt != null) { try { en.Linetype = lt; } catch { } }
-                                        done++; break;
-                                    }
-                                    default: errors.Add("unknown action '" + action + "'"); break;
+                                    if (tr.GetObject(Handle(db, h), OpenMode.ForRead) is not Entity en) continue;
+                                    ext.AddExtents(en.GeometricExtents);
+                                    any = true;
                                 }
+                                catch { /* Per-handle errors are reported when opening for write. */ }
                             }
-                            catch (Exception ex) { errors.Add(en.Handle + ": " + ex.Message); }
+                            var centre = any ? ext.MinPoint + (ext.MaxPoint - ext.MinPoint) * 0.5 : Point3d.Origin;
+                            commonBase = new Point3d(centre.X, centre.Y, 0);
                         }
-                        tr.Commit();
                     }
-                    doc.Editor.Regen();
-                    result = action + ": " + done + " entit" + (done == 1 ? "y" : "ies") + " processed" +
-                             (created.Count > 0 ? "; new handles " + string.Join(",", created.Take(200)) : "") +
-                             (errors.Count > 0 ? "; errors: " + string.Join("; ", errors.Take(10)) : "") + ".";
+                    var basePt = commonBase ?? Point3d.Origin;
+
+                    foreach (var en in ents)
+                    {
+                        try
+                        {
+                            int before = done, copies = created.Count;
+                            bool erase = action is "erase" or "delete";
+                            switch (action)
+                            {
+                                case "move":
+                                    en.TransformBy(Matrix3d.Displacement(new Vector3d(D(input, "dx") ?? 0, D(input, "dy") ?? 0, 0))); done++; break;
+                                case "copy":
+                                {
+                                    var c = (Entity)en.Clone();
+                                    c.TransformBy(Matrix3d.Displacement(new Vector3d(D(input, "dx") ?? 0, D(input, "dy") ?? 0, 0)));
+                                    ms.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true); created.Add(c.Handle.ToString());
+                                    progress?.Add(c, action); done++; break;
+                                }
+                                case "rotate":
+                                    en.TransformBy(Matrix3d.Rotation(Rad(D(input, "angle") ?? 0), Vector3d.ZAxis, basePt)); done++; break;
+                                case "scale":
+                                    en.TransformBy(Matrix3d.Scaling(D(input, "factor") ?? 1, basePt)); done++; break;
+                                case "mirror":
+                                {
+                                    var line = new Line3d(P(input, "x1", "y1"), P(input, "x2", "y2"));
+                                    var m = Matrix3d.Mirroring(line);
+                                    if (B(input, "keep", true))
+                                    {
+                                        var c = (Entity)en.Clone(); c.TransformBy(m);
+                                        ms.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true); created.Add(c.Handle.ToString());
+                                        progress?.Add(c, action);
+                                    }
+                                    else en.TransformBy(m);
+                                    done++; break;
+                                }
+                                case "offset":
+                                {
+                                    if (!(en is Curve cv)) { errors.Add(en.Handle + ": not a curve"); break; }
+                                    foreach (DBObject ob in cv.GetOffsetCurves(D(input, "distance") ?? 1))
+                                    {
+                                        var c = (Entity)ob; ms.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true); created.Add(c.Handle.ToString());
+                                        progress?.Add(c, action);
+                                    }
+                                    done++; break;
+                                }
+                                case "erase":
+                                case "delete":
+                                    var erased = progress?.Capture(en, "erase");
+                                    en.Erase();
+                                    progress?.Add(erased);
+                                    done++; break;
+                                case "properties":
+                                case "props":
+                                {
+                                    string layer = S(input, "layer");
+                                    if (layer != null) { EnsureLayer(db, tr, layer, null, null); en.Layer = layer; }
+                                    string color = S(input, "color"); if (color != null) SetColor(en, color);
+                                    string lt = S(input, "linetype"); if (lt != null) { try { en.Linetype = lt; } catch { } }
+                                    done++; break;
+                                }
+                                default: errors.Add("unknown action '" + action + "'"); break;
+                            }
+                            if (done > before && !erase && action != "offset" && created.Count == copies) progress?.Add(en, action);
+                        }
+                        catch (Exception ex) { errors.Add(en.Handle + ": " + ex.Message); }
+                    }
+                    tr.Commit();
                 }
-                catch (Exception ex) { result = "Error: " + ex.Message; }
-                await Task.Yield();
-            }, null);
-            return result;
+                if (!visual || index + 1 == handles.Count) doc.Editor.Regen();
+                else doc.Editor.UpdateScreen();
+                progress?.Show(visual ? VisualSteps.EditMs : 0, index, handles.Count);
+            });
+            if (failure != null) return failure;
+            return action + ": " + done + " entit" + (done == 1 ? "y" : "ies") + " processed" +
+                     (created.Count > 0 ? "; new handles " + string.Join(",", created.Take(200)) : "") +
+                     (errors.Count > 0 ? "; errors: " + string.Join("; ", errors.Take(10)) : "") + ".";
         }
 
         // ------------------------------------------------------------------ blocks
@@ -637,7 +705,7 @@ namespace AutoGAD
 
         // ------------------------------------------------------------------ selection
 
-        private static string GetSelection(Document doc)
+        private static async Task<string> GetSelection(Document doc)
         {
             try
             {
@@ -645,6 +713,13 @@ namespace AutoGAD
                 using (doc.LockDocument()) psr = doc.Editor.SelectImplied();
                 if (psr.Status != PromptStatus.OK || psr.Value == null || psr.Value.Count == 0) return "Nothing is selected in AutoCAD.";
                 var list = new List<object>();
+                int selected = psr.Value.Count;
+                if (McpServer.VisualEditing)
+                {
+                    var ids = psr.Value.GetObjectIds().Take(200).ToList();
+                    await AgentTools.InspectEntities(doc, ids, list);
+                    return CadJson.Serialize(new Dictionary<string, object> { ["selected"] = selected, ["entities"] = list });
+                }
                 using (doc.LockDocument())
                 using (var tr = doc.Database.TransactionManager.StartTransaction())
                 {
@@ -720,6 +795,7 @@ namespace AutoGAD
                     }
                     double k = width / res.Width;
                     var db = doc.Database;
+                    var progress = McpServer.Progress(doc);
                     int n = 0;
                     using (var tr = db.TransactionManager.StartTransaction())
                     {
@@ -734,12 +810,14 @@ namespace AutoGAD
                             pl.Closed = res.Closed[i];
                             pl.Layer = layer;
                             ms.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
+                            progress?.Add(pl);
                             n++;
                         }
                         tr.Commit();
                     }
                     if (zoom) { try { doc.Editor.Command("_.ZOOM", "_E"); } catch { } }
                     doc.Editor.Regen();
+                    progress?.Show();
                     result = "Inserted " + n + " polylines on layer " + layer + ", extents (" + F(x0) + ", " + F(y0) + ") - (" + F(x0 + width) + ", " + F(y0 + res.Height * k) + ").";
                 }
                 catch (Exception ex) { result = "Error: " + ex.Message; }

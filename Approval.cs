@@ -59,7 +59,7 @@ namespace AutoGAD
 
             var intro = new Label
             {
-                Text = "Claude wants to apply this change to the drawing. Allow?",
+                Text = (McpServer.ActiveAgent ?? "AutoGAD") + " wants to apply this change to the drawing. Allow?",
                 Dock = DockStyle.Top,
                 Height = 28,
                 Padding = new Padding(10, 8, 10, 0),

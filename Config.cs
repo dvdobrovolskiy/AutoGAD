@@ -20,7 +20,8 @@ namespace AutoGAD
     ///   maxTokens, effort, fallbacks (Anthropic only), autoApprove
     ///   stream            OpenAI-compatible replies are read as a stream (default true; false = one blocking reply)
     ///   telemetry         anonymous usage statistics on/off (default on) | installId  random id | telemetryUrl  override
-    ///   mcp               local MCP server for Claude Code on/off (default off) | mcpPort (7711) | mcpToken  bearer token, generated
+    ///   mcp               local MCP server on/off (default off) | mcpPort (7711) | mcpToken  bearer token, generated
+    ///   visualEditing     step through MCP object queries and edits (default on)
     /// Keys are stored DPAPI-encrypted for the current Windows user, never in plain text. A plain-text
     /// "apiKey" (or the installer's apikey.pending file) is migrated to the encrypted field on first read.
     /// If nothing is configured, ANTHROPIC_API_KEY / OPENAI_API_KEY from the environment are used.
@@ -60,7 +61,9 @@ namespace AutoGAD
         public bool Telemetry = true;       // anonymous usage statistics (see Telemetry.cs for what is and is not sent)
         public string InstallId = "";       // random id created on first load; the only thing that ties events together
         public string TelemetryUrl = "";    // empty = Telemetry.DefaultUrl
-        public bool Mcp = false;            // local MCP server so Claude Code can drive AutoCAD (see McpServer.cs)
+        public bool Mcp = false;
+        private const bool DefaultVisualEditing = true;
+        public bool VisualEditing = DefaultVisualEditing;
         public int McpPort = McpServer.DefaultPort;
         public Dictionary<string, ModelPrice> OpenAiPrices = new Dictionary<string, ModelPrice>(StringComparer.OrdinalIgnoreCase);
         public string McpToken = "";        // bearer token the client must send; generated on first load
@@ -232,6 +235,7 @@ namespace AutoGAD
             c.TelemetryUrl = Str(o, "telemetryUrl", "").Trim();
             c.InstallId = Str(o, "installId", "").Trim();
             c.Mcp = Bool(o, "mcp", false);
+            c.VisualEditing = Bool(o, "visualEditing", DefaultVisualEditing);
             c.McpPort = Int(o, "mcpPort", McpServer.DefaultPort);
             if (c.McpPort < 1024 || c.McpPort > 65535) c.McpPort = McpServer.DefaultPort;
             c.McpToken = Str(o, "mcpToken", "").Trim();
@@ -387,7 +391,7 @@ namespace AutoGAD
                                         string openAiBaseUrl = null, int? maxTokens = null, string effort = null,
                                         bool? fallbacks = null, bool? autoApprove = null, bool? telemetry = null,
                                         bool? mcp = null, int? mcpPort = null,
-                                        IDictionary<string, ModelPrice> openAiPrices = null)
+                                        IDictionary<string, ModelPrice> openAiPrices = null, bool? visualEditing = null)
         {
             var o = ReadJson() ?? Template();
             if (openAiPrices != null)
@@ -398,6 +402,7 @@ namespace AutoGAD
                 o["openaiPrices"] = prices;
             }
             if (mcp != null) o["mcp"] = mcp.Value;
+            if (visualEditing != null) o["visualEditing"] = visualEditing.Value;
             if (mcpPort != null) o["mcpPort"] = mcpPort.Value;
             if (provider != null) o["provider"] = NormalizeProvider(provider);
             if (model != null) o["model"] = model;
@@ -437,6 +442,7 @@ namespace AutoGAD
             ["telemetry"] = true,
             ["telemetryUrl"] = "",
             ["mcp"] = false,
+            ["visualEditing"] = DefaultVisualEditing,
             ["mcpPort"] = McpServer.DefaultPort
         };
 

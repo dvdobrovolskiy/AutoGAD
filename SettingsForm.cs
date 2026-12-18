@@ -40,6 +40,7 @@ namespace AutoGAD
         private readonly CheckBox _auto;
         private readonly CheckBox _telemetry;
         private readonly CheckBox _mcp;
+        private readonly CheckBox _visualEditing;
         private readonly Button _ok, _cancel;
 
         private Config _cfg;
@@ -58,7 +59,9 @@ namespace AutoGAD
                 DialogResult r;
                 try { r = AcApp.ShowModalDialog(f); }
                 catch { r = f.ShowDialog(); }
-                return r == DialogResult.OK;
+                if (r != DialogResult.OK) return false;
+                McpServer.Apply(Config.Load());
+                return true;
             }
         }
 
@@ -77,7 +80,7 @@ namespace AutoGAD
             MaximizeBox = MinimizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(520, 566);
+            ClientSize = new Size(520, 594);
             BackColor = Color.FromArgb(37, 37, 38);
             ForeColor = Color.Gainsboro;
             Font = new Font("Segoe UI", 9f);
@@ -198,11 +201,16 @@ namespace AutoGAD
                 "plus which features are used (counts only). Never prompts, answers, file or layer names,\n" +
                 "drawing contents or the API key.");
             y += 28;
-            _mcp = Check("Local MCP server for Claude Code (http://127.0.0.1:" + cfg.McpPort + McpServer.Endpoint + ")", cfg.Mcp);
+            _mcp = Check("Local MCP server (http://127.0.0.1:" + cfg.McpPort + McpServer.Endpoint + ")", cfg.Mcp);
             new ToolTip { AutoPopDelay = 30000 }.SetToolTip(_mcp,
-                "Lets Claude Code (or any MCP client) on this PC use the AutoGAD tools on the active drawing.\n" +
-                "Loopback only, protected by a token from config.json; edits still ask for confirmation unless\n" +
-                "auto-approve is on. Run AUTOGADMCP for the one-line registration command.");
+                "Lets MCP clients on this PC use AutoGAD tools on the active drawing.\n" +
+                "Use the displayed URL and the mcpToken from config.json as the bearer token.\n" +
+                "Edits require confirmation unless auto-approve is on.");
+            y += 28;
+            _visualEditing = Check("Visual editing — show MCP queries and edits one object at a time", cfg.VisualEditing);
+            new ToolTip { AutoPopDelay = 30000 }.SetToolTip(_visualEditing,
+                "Ask agents to use quick individual steps. Follow the pointer as AutoGAD inspects, draws or edits each object.\n" +
+                "Each edit commits separately. Layer changes still affect the whole layer at once.");
             y += 30;
 
             var path = new Label
@@ -228,7 +236,7 @@ namespace AutoGAD
                                               lModel, _model, _baseUrlLabel, _baseUrl,
                                               _priceLabel, _priceUnits[0], _priceIn, _priceUnits[1], _priceOut, _priceUnits[2], _priceCached,
                                               lEffort, _effort, _effortHint, lTokens, _maxTokens, _fallbacks, _auto, _telemetry,
-                                              _mcp, path, _removeKey, _ok, _cancel });
+                                              _mcp, _visualEditing, path, _removeKey, _ok, _cancel });
             AcceptButton = _ok;
             CancelButton = _cancel;
 
@@ -480,6 +488,7 @@ namespace AutoGAD
                                     autoApprove: _auto.Checked,
                                     telemetry: _telemetry.Checked,
                                     mcp: _mcp.Checked,
+                                    visualEditing: _visualEditing.Checked,
                                     openAiPrices: _prices);
                 Telemetry.Apply(_telemetry.Checked);
                 Telemetry.Feature("settings", new Dictionary<string, object>

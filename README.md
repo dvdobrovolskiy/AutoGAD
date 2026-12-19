@@ -212,10 +212,11 @@ the provider in the key dialog or in Settings; both keys can be stored, so switc
 setting. A key is needed once per Windows user. Set or change it any time:
 
 - inside AutoCAD: **AutoGAD → Settings** / `AUTOGADSET` / the **Settings** button — pick the provider,
-  paste the key, *Test* checks it against the API without spending tokens, *Save* stores it (the
-  palette opens this dialog by itself when you send a question without a key; `AUTOGADKEY` still
-  opens the same dialog) — validates the key with
-  a free `GET /v1/models` call before saving, and can remove it;
+  enter the key and model, then choose *Test*. This checks the API root and looks up the
+  selected model without sending a generation request. For compatible servers it also checks
+  advertised tool support where available. *Save* repeats the check for changed settings.
+  If a private server hides its catalog you may save unverified settings after a warning.
+  A successful lookup cannot guarantee generation permission or credit.
 - during install (`AutoGADSetup.exe` asks; `install.ps1` prompts);
 - `install.ps1 -SetKey`;
 - or the `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` environment variables (used when nothing is stored).
@@ -396,6 +397,11 @@ point prompt is not counted), process CPU time and memory growth per tool, error
 plugin / AutoCAD / OS versions, entity count of the drawing, how many attachments of which kind - keyed
 by a random `installId`. Never sent: prompts, answers, tool arguments or results, file / layer / block
 names, drawing contents, attached files, the API key.
+Diagnostics include the endpoint category (such as local or custom), request stage, retry count,
+failed request duration, issue category and command family. They exclude endpoint addresses,
+provider error text and command arguments. The dashboard separates turns that reached a final
+reply after a tool error from failed turns. Always inspect the drawing after an uncertain command.
+
 Events that fail to send are spooled in `%APPDATA%\AutoGAD\telemetry\` (≤ 512 KB) and retried. A turn
 that dies with the AutoCAD process (crash, out of memory, reboot) is reported on the next start as a
 turn with a `ProcessDied` error. The palette says so once per session in its welcome line.

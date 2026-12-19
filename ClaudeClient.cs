@@ -22,6 +22,7 @@ namespace AutoGAD
         private const string FallbackBeta = "server-side-fallback-2026-07-01";
 
         private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        public int RetryCount { get; private set; }
         private readonly Config _cfg;
 
         public ClaudeClient(Config cfg) { _cfg = cfg; }
@@ -32,6 +33,7 @@ namespace AutoGAD
         /// </summary>
         public async Task<JsonObject> CreateMessageAsync(JsonArray system, JsonArray messages, JsonArray tools, CancellationToken cancellationToken = default)
         {
+            RetryCount = 0;
             // Clone the caller's arrays: a JsonNode can only have one parent, and these
             // arrays are reused across turns, so assigning them into a fresh body each call
             // would throw "node already has a parent" on the second request.
@@ -56,8 +58,10 @@ namespace AutoGAD
                 body["fallbacks"] = "default";
             }
 
+            for (int attempt = 0; ; attempt++)
             using (var req = new HttpRequestMessage(HttpMethod.Post, ApiUrl))
             {
+                RetryCount = attempt;
                 req.Headers.Add("x-api-key", _cfg.ApiKey);
                 req.Headers.Add("anthropic-version", ApiVersion);
                 if (_cfg.Fallbacks) req.Headers.Add("anthropic-beta", FallbackBeta);
@@ -67,11 +71,15 @@ namespace AutoGAD
                 {
                     string txt = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                     if (!resp.IsSuccessStatusCode)
+                    {
+                        if (attempt == 0 && await LlmClient.RetryBusyAsync(resp, txt, cancellationToken).ConfigureAwait(false)) continue;
                         throw new LlmApiException("Claude", (int)resp.StatusCode, ErrorMessage(txt));
+                    }
                     JsonObject reply = null;
                     try { reply = JsonNode.Parse(txt) as JsonObject; } catch { }
                     // a proxy or captive portal answering in place of the API
-                    if (reply == null) throw new LlmApiException("Claude", (int)resp.StatusCode, "the reply is not JSON", notApi: true);
+                    if (reply?["content"] is not JsonArray)
+                        throw new LlmApiException("Claude", (int)resp.StatusCode, "Missing Messages API content.", notApi: true);
                     return reply;
                 }
             }

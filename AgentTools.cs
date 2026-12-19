@@ -60,7 +60,7 @@ namespace AutoGAD
 
                 // ---- write tools (each prompts the user for confirmation unless auto-approve is on) ----
                 Tool("run_command",
-                    "Run an AutoCAD command line string in the active drawing. AutoCAD may be localized (e.g. Russian), so use English names with the '_' prefix for the command AND its keyword options: '_.ZOOM\\n_E', '_-ZOOM\\n_W\\n0,0\\n100,100', '_REGEN'. Each \\n is Enter. Values (coordinates, layer/pattern names, numbers) take no prefix. The result reports unknown or cancelled commands and the new command-line text (prompts may be in the UI language - read the keyword list there); AutoLISP and script launchers are rejected. A command still active after 15 s without progress is sent Esc when AutoCAD is responsive; native busy operations cannot be forcibly interrupted. To move/copy/erase objects prefer modify (by handle) over command-line selection. Verify geometry changes with a query tool. The user is asked to confirm before it runs.",
+                    "Run one non-interactive command in the active drawing. Use the document tools to switch drawings. If execution is uncertain inspect the drawing before any further edit. AutoCAD may be localized (e.g. Russian), so use English names with the '_' prefix for the command AND its keyword options: '_.ZOOM\\n_E', '_-ZOOM\\n_W\\n0,0\\n100,100', '_REGEN'. Each \\n is Enter. Values (coordinates, layer/pattern names, numbers) take no prefix. The result reports unknown or cancelled commands and the new command-line text (prompts may be in the UI language - read the keyword list there); AutoLISP and script launchers are rejected. A command still active after 15 s without progress is sent Esc when AutoCAD is responsive; native busy operations cannot be forcibly interrupted. To move/copy/erase objects prefer modify (by handle) over command-line selection. Verify geometry changes with a query tool. The user is asked to confirm before it runs.",
                     Props(("command", "string", "The command-line text to execute, e.g. '_.ZOOM\\n_E'.")), new[] { "command" }),
 
                 Tool("set_layer_state",
@@ -142,7 +142,7 @@ namespace AutoGAD
         /// <param name="userMem">Cross-drawing notes for this user.</param>
         /// <param name="drawingMem">Notes for the active drawing.</param>
         public static async Task<string> ExecuteAsync(string name, JsonObject input, Document doc,
-                                                      Memory userMem = null, Memory drawingMem = null)
+                                                      Memory userMem = null, Memory drawingMem = null, Action<string> commandIssue = null)
         {
             switch (name)
             {
@@ -152,7 +152,7 @@ namespace AutoGAD
                 case "get_context": return CadJson.BuildContext(doc.Database);
                 case "zoom": return await Zoom(doc, input);
 
-                case "run_command": return await RunCommand(doc, input);
+                case "run_command": return await RunCommand(doc, input, commandIssue);
                 case "set_layer_state": return await SetLayerState(doc, input);
                 case "create_text": return await CreateText(doc, input);
                 case "replace_text": return await ReplaceText(doc, input);
@@ -366,69 +366,59 @@ namespace AutoGAD
         /// <summary>Gate a write: auto-approve (setting or "allow all this session") or a confirm dialog.</summary>
         private static bool Confirm(string title, string detail) => Approval.Confirm(title, detail);
 
-        private static async Task<string> RunCommand(Document doc, JsonObject input)
+        private static async Task<string> RunCommand(Document doc, JsonObject input, Action<string> issue)
         {
-            string cmd = Str(input, "command");
-            if (string.IsNullOrWhiteSpace(cmd)) return "Error: no command.";
+            string Error(string code, string detail)
+            {
+                issue?.Invoke(code);
+                return "Error: " + detail;
+            }
+            var docs = AcApp.DocumentManager;
+            bool Active() => doc != null && ReferenceEquals(docs.MdiActiveDocument, doc);
+            string Preflight()
+            {
+                if (!Active()) return Error("drawing_changed", "The active drawing changed. No command was queued.");
+                if (!string.IsNullOrEmpty(doc.CommandInProgress))
+                    return Error("busy", "Finish the active AutoCAD command first. No command was queued.");
+                return null;
+            }
+            string cmd = CommandPolicy.Normalize(Str(input, "command"));
             string problem = CommandPolicy.Problem(cmd);
-            if (problem != null) return "Error: " + problem + " No command was queued.";
+            if (problem != null) return Error("blocked", problem + " No command was queued.");
             cmd = GlobalCommandName(cmd);
+            if (Preflight() is string beforeApproval) return beforeApproval;
             if (!Confirm("Run AutoCAD command", cmd)) return "User declined to run this command. Ask them what they'd prefer instead.";
+            if (Preflight() is string afterApproval) return afterApproval;
 
             // Watch what the command line does with the string, so the model sees failures instead of "queued".
             var unknown = new List<string>();
             var cancelled = new List<string>();
-            int events = 0, commandDepth = 0;
+            int events = 0, commandDepth = 0, completed = 0;
+            bool failed = false, switched = false, destroyed = false;
             var lastEvent = DateTime.UtcNow;
             void Touch() { events++; lastEvent = DateTime.UtcNow; }
             UnknownCommandEventHandler onUnknown = (s, e) => { unknown.Add(e.GlobalCommandName); Touch(); };
             CommandEventHandler onStart = (s, e) => { commandDepth++; Touch(); };
-            CommandEventHandler onEnd = (s, e) => { commandDepth = Math.Max(0, commandDepth - 1); Touch(); };
+            CommandEventHandler onEnd = (s, e) => { if (commandDepth == 1) completed++; commandDepth = Math.Max(0, commandDepth - 1); Touch(); };
             CommandEventHandler onCancel = (s, e) => { cancelled.Add(e.GlobalCommandName); onEnd(s, e); };
+            CommandEventHandler onFail = (s, e) => { failed = true; onCancel(s, e); };
+            void Activated(object sender, DocumentCollectionEventArgs e) { if (!ReferenceEquals(e.Document, doc)) switched = true; }
+            void Closing(object sender, DocumentCollectionEventArgs e)
+            {
+                if (!ReferenceEquals(e.Document, doc)) return;
+                destroyed = true;
+                Detach();
+            }
+            const string changed = "Drawing changed or closed during execution. Inspect the original drawing before retrying.";
 
             var before = CommandLines();
             var progress = McpServer.Progress(doc);
             var database = progress == null ? null : doc.Database;
             void Changed(object sender, ObjectEventArgs args)
             {
-                if (commandDepth > 0) progress.OnChange(args);
+                if (!switched && !destroyed && commandDepth > 0) progress.OnChange(args);
             }
-            doc.UnknownCommand += onUnknown;
-            doc.CommandWillStart += onStart;
-            doc.CommandEnded += onEnd;
-            doc.CommandCancelled += onCancel;
-            doc.CommandFailed += onCancel;
-            bool stuck = false, exceededDeadline = false;
-            try
-            {
-                if (progress != null)
-                {
-                    database.ObjectAppended += Changed;
-                    database.ObjectModified += Changed;
-                }
-                // With the AutoGAD palette focused, AutoCAD leaves the queued string unprocessed until the next
-                // input arrives (the output then shows up one call late); focusing the drawing makes it run now.
-                try { Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView(); } catch { }
-                doc.SendStringToExecute(cmd.EndsWith("\n") ? cmd : cmd + "\n", true, false, true);
-                var elapsed = System.Diagnostics.Stopwatch.StartNew();
-                while (true)
-                {
-                    await Telemetry.Idle(100);   // yields to AutoCAD, which runs the queued string meanwhile
-                    bool idle = string.IsNullOrEmpty(doc.CommandInProgress);
-                    double total = elapsed.Elapsed.TotalSeconds;
-                    if (total > 60) { exceededDeadline = true; stuck = !idle; break; }
-                    if (idle && events > 0 && (DateTime.UtcNow - lastEvent).TotalMilliseconds > 400) break;
-                    if (idle && events == 0 && total > 3) break;   // lisp / sysvar input fires no command events
-                    // a long regen fires no events, so give up only after 15 s of silence (60 s at most)
-                    if ((DateTime.UtcNow - lastEvent).TotalSeconds > 15 && total > 15 || total > 60) { stuck = !idle; break; }
-                }
-                if (stuck)
-                {
-                    doc.SendStringToExecute("\x03\x03", true, false, true);   // Esc Esc: don't leave AutoCAD waiting on a prompt
-                    await Telemetry.Idle(300);
-                }
-            }
-            finally
+            void Detach()
             {
                 if (progress != null)
                 {
@@ -439,19 +429,70 @@ namespace AutoGAD
                 doc.CommandWillStart -= onStart;
                 doc.CommandEnded -= onEnd;
                 doc.CommandCancelled -= onCancel;
-                doc.CommandFailed -= onCancel;
+                doc.CommandFailed -= onFail;
             }
-            if (!stuck && !exceededDeadline && unknown.Count == 0 && cancelled.Count == 0)
-                progress?.ShowCommandChanges();
+            bool stuck = false, exceededDeadline = false;
+            try
+            {
+                docs.DocumentActivated += Activated;
+                docs.DocumentToBeDestroyed += Closing;
+                doc.UnknownCommand += onUnknown;
+                doc.CommandWillStart += onStart;
+                doc.CommandEnded += onEnd;
+                doc.CommandCancelled += onCancel;
+                doc.CommandFailed += onFail;
+                if (progress != null)
+                {
+                    database.ObjectAppended += Changed;
+                    database.ObjectModified += Changed;
+                }
+                // With the AutoGAD palette focused, AutoCAD leaves the queued string unprocessed until the next
+                // input arrives (the output then shows up one call late); focusing the drawing makes it run now.
+                try { Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView(); } catch { }
+                if (switched || destroyed) return Error("drawing_changed", "Drawing changed. No command was queued.");
+                if (Preflight() is string beforeQueue) return beforeQueue;
+                doc.SendStringToExecute(cmd.EndsWith("\n") ? cmd : cmd + "\n", false, false, true);
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    await Telemetry.Idle(100);   // yields to AutoCAD, which runs the queued string meanwhile
+                    if (switched || destroyed || !Active()) return Error("drawing_changed", changed);
+                    bool idle = string.IsNullOrEmpty(doc.CommandInProgress);
+                    double total = elapsed.Elapsed.TotalSeconds;
+                    if (total > 60) { exceededDeadline = true; stuck = !idle; break; }
+                    if (idle && events > 0 && (DateTime.UtcNow - lastEvent).TotalMilliseconds > 400) break;
+                    if (idle && events == 0 && total > 3) break;   // lisp / sysvar input fires no command events
+                    // a long regen fires no events, so give up only after 15 s of silence (60 s at most)
+                    if ((DateTime.UtcNow - lastEvent).TotalSeconds > 15 && total > 15 || total > 60) { stuck = !idle; break; }
+                }
+                // A later command could belong to the user. Never send Esc to it.
+                if (stuck && commandDepth > 0 && completed == 0 && Active())
+                {
+                    doc.SendStringToExecute("\x03\x03", false, false, true);
+                    await Telemetry.Idle(300);
+                }
+            }
+            finally
+            {
+                docs.DocumentActivated -= Activated;
+                docs.DocumentToBeDestroyed -= Closing;
+                if (!destroyed) Detach();
+            }
+            if (switched || destroyed || !Active()) return Error("drawing_changed", changed);
+            string code = CommandPolicy.Failure(exceededDeadline, stuck, unknown.Count > 0, failed,
+                                                cancelled.Count > 0, completed > 0 && commandDepth == 0);
+            if (code == null) progress?.ShowCommandChanges();
+            else issue?.Invoke(code);
 
             var sb = new System.Text.StringBuilder();
-            sb.Append(unknown.Count == 0 && cancelled.Count == 0 && !stuck && !exceededDeadline ? "Command ran: " : "Error: command had problems: ").Append(cmd.TrimEnd('\n'));
+            sb.Append(code == null ? "Command ran: " : "Error: command had problems: ").Append(cmd.TrimEnd('\n'));
+            if (code == "unconfirmed") sb.Append("\nAutoCAD did not confirm completion. The input may still be queued. Inspect the drawing before retrying.");
             if (exceededDeadline) sb.Append("\nThe 60-second command budget was exceeded. AutoCAD may have blocked the watchdog while busy. The command may have changed the drawing; inspect it before retrying.");
             if (unknown.Count > 0)
                 sb.Append("\nUnknown command(s): ").Append(string.Join(", ", unknown))
                   .Append(" - AutoCAD may be localized: use English names with '_' ('_-ZOOM', options '_W'); a failed line makes every later line run as a command.");
             if (cancelled.Count > 0) sb.Append("\nCancelled/failed: ").Append(string.Join(", ", cancelled));
-            if (stuck) sb.Append("\nThe command was still active after 15 s without progress and was cancelled with Esc - an option or value was probably not accepted (check the prompt below; options in a localized AutoCAD need the '_' prefix).");
+            if (stuck) sb.Append("\nThe command stalled. Check the command prompt and inspect the drawing before retrying. Localized keywords need an underscore prefix.");
             string echo = NewLines(before, CommandLines());
             if (echo.Length > 0) sb.Append("\nCommand line:\n").Append(echo);
             return sb.ToString();

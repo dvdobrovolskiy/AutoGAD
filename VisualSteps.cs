@@ -23,7 +23,7 @@ namespace AutoGAD
         // delay. Only the host dispatcher may call the CAD delegate. Keep ownership of
         // the outer MCP call until the last step has actually finished.
         public static async Task Run(int count, int delay, Action<Action> post, Func<bool> current,
-            Func<int, Task> step, CancellationToken stop)
+            Func<int, Task> step, CancellationToken stop, Func<Task, bool> overlapFrame = null)
         {
             for (int i = 0; i < count; i++)
             {
@@ -40,9 +40,11 @@ namespace AutoGAD
                 using var shutdown = stop.Register(() => item.CancelBeforeStart("MCP server stopped."));
                 post(item.TryStart);
                 await item.Completion.ConfigureAwait(false);
-                // Give even a one-object request a frame before the next queued call.
+                // Multi-object requests keep their full pacing and queue ownership.
                 // A stop after the final commit must still report the completed edit.
-                await Task.Delay(delay, i + 1 == count ? CancellationToken.None : stop).ConfigureAwait(false);
+                var frame = Task.Delay(delay, i + 1 == count ? CancellationToken.None : stop);
+                if (count == 1 && overlapFrame?.Invoke(frame) == true) return;
+                await frame.ConfigureAwait(false);
             }
         }
     }

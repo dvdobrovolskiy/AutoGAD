@@ -25,6 +25,7 @@ namespace AutoGAD
     /// </summary>
     public interface ILlmClient
     {
+        int RetryCount => 0;
         Task<JsonObject> CreateMessageAsync(JsonArray system, JsonArray messages, JsonArray tools, CancellationToken cancellationToken = default);
     }
 
@@ -33,38 +34,121 @@ namespace AutoGAD
         public static ILlmClient Create(Config cfg) =>
             cfg.IsOpenAi ? (ILlmClient)new OpenAiClient(cfg) : new ClaudeClient(cfg);
 
-        private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        // Keep private proxy hosts, URLs, keys and provider prose out of diagnostics sent to the collector.
+        internal static string EndpointKind(Config cfg)
+        {
+            if (!cfg.IsOpenAi) return "anthropic";
+            if (!Uri.TryCreate(cfg.OpenAiBaseUrl, UriKind.Absolute, out var u)) return "invalid";
+            return u.Host switch { "api.openai.com" => "openai", "openrouter.ai" => "openrouter",
+                _ => u.IsLoopback ? "local" : "custom" };
+        }
 
-        /// <summary>Cheap key check (lists models, costs no tokens). Returns null when the key works, else a message.</summary>
-        public static async Task<string> ValidateKeyAsync(string provider, string key, string baseUrl)
+        internal static string Category(Exception ex)
+        {
+            if (ex is TimeoutException) return "timeout";
+            if (ex is OperationCanceledException) return "cancelled";
+            if (ex is HttpRequestException) return "network";
+            if (ex is not LlmApiException api) return "exception";
+            string text = api.Detail.ToLowerInvariant();
+            if (api.NotApi || text.Contains("<html")) return "invalid_response";
+            if (text.Contains("quota") || text.Contains("credit") || text.Contains("billing")) return "quota";
+            if (api.Status == 404 && text.Contains("model")) return "model_unavailable";
+            if (api.Status == 400 && (text.Contains("tool_choice") || text.Contains("function calling") ||
+                text.Contains("tools are not supported"))) return "tools_unsupported";
+            if (api.Status == 400 && text.Contains("context")) return "context";
+            return api.Status switch {
+                200 => "invalid_response", 400 => "request", 401 => "authentication", 402 => "quota",
+                403 => "permission", 404 or 405 => "route_or_model", 429 => "rate_limit",
+                >= 500 => "upstream", _ => "api"
+            };
+        }
+
+        // A setup check must never follow a redirect with provider credentials.
+        private static readonly HttpClient Probe = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 8 * 1024 * 1024
+        };
+
+        public static string EndpointProblem(string root)
+        {
+            if (!Uri.TryCreate(root, UriKind.Absolute, out var u) || (u.Scheme != "https" && u.Scheme != "http")
+                || u.UserInfo.Length != 0 || u.Query.Length != 0 || u.Fragment.Length != 0)
+                return "Enter an HTTP or HTTPS API base URL without credentials, query or fragment.";
+            if (Regex.IsMatch(u.AbsolutePath, @"/(models|messages|responses|completions)/?$", RegexOptions.IgnoreCase))
+                return "Enter the API root, without a model list or generation endpoint. This client appends /chat/completions.";
+            if (u.Host.Equals("api.openai.com", StringComparison.OrdinalIgnoreCase) && u.AbsolutePath.TrimEnd('/') != "/v1")
+                return "Use https://api.openai.com/v1 as the OpenAI API root.";
+            if (u.Host.Equals("openrouter.ai", StringComparison.OrdinalIgnoreCase) && u.AbsolutePath.TrimEnd('/') != "/api/v1")
+                return "Use https://openrouter.ai/api/v1 as the OpenRouter API root.";
+            return null;
+        }
+
+        // Catalog availability does not guarantee generation permission or credit.
+        public static async Task<string> ValidateKeyAsync(string provider, string key, string baseUrl, string model = null)
         {
             bool openai = Config.NormalizeProvider(provider) == Config.ProviderOpenAi;
-            string root = Config.NormalizeBaseUrl(baseUrl ?? Config.DefaultOpenAiBaseUrl);
-            string url = openai ? root + "/models" : "https://api.anthropic.com/v1/models?limit=1";
-            using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+            string root = openai ? Config.NormalizeBaseUrl(baseUrl ?? Config.DefaultOpenAiBaseUrl) : "https://api.anthropic.com/v1";
+            if (string.IsNullOrWhiteSpace(key) || key.Contains('\r') || key.Contains('\n')) return "Enter a valid API key.";
+            string problem = EndpointProblem(root) ?? LlmErrors.Plain(LlmErrors.KeyMismatch(provider, key, root));
+            if (problem != null) return problem;
+            model = model?.Trim();
+            if (model != null && (model.Length == 0 || model.Length > 256 || Regex.IsMatch(model, @"[\x00-\x1f]")))
+                return "Enter a valid model ID.";
+            bool single = !openai && model != null;
+            string url = root + "/models" + (single ? "/" + Uri.EscapeDataString(model) : "");
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (openai) req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
+            else
             {
-                if (openai) req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
-                else
-                {
-                    req.Headers.Add("x-api-key", key);
-                    req.Headers.Add("anthropic-version", "2023-06-01");
-                }
-                using (var resp = await Http.SendAsync(req).ConfigureAwait(false))
-                {
-                    if (resp.IsSuccessStatusCode) return null;
-                    if (resp.StatusCode == HttpStatusCode.Unauthorized)
-                    {
-                        string mismatch = LlmErrors.Plain(LlmErrors.KeyMismatch(provider, key, root));
-                        return "Rejected by the API (401): this key is not valid." + (mismatch == null ? "" : "\r\n" + mismatch);
-                    }
-                    if (resp.StatusCode == HttpStatusCode.Forbidden)
-                        return "Rejected by the API (403): the key exists but lacks permission.";
-                    if (openai && (resp.StatusCode == HttpStatusCode.NotFound || resp.StatusCode == HttpStatusCode.MethodNotAllowed))
-                        return "Could not verify the key — " + url + " does not exist. The base URL is probably not the API address " +
-                               "(it usually ends with /v1).";
-                    return "Could not verify the key — the API replied " + (int)resp.StatusCode + " " + resp.ReasonPhrase + ".";
-                }
+                req.Headers.Add("x-api-key", key);
+                req.Headers.Add("anthropic-version", "2023-06-01");
             }
+            using var resp = await Probe.SendAsync(req).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return (int)resp.StatusCode switch
+                {
+                    401 => "Authentication failed (401). Check the key and selected provider.",
+                    403 => "Model lookup denied (403). Check project permissions and provider access.",
+                    404 when single => "Model unavailable (404). Verify the Anthropic model ID and access.",
+                    404 or 405 => "Model unverified. Check the API root. This service may not support GET /models.",
+                    429 => "Model lookup rate limited (429). Try again later.",
+                    _ => "Model unverified. The model endpoint returned HTTP " + (int)resp.StatusCode + "."
+                };
+
+            JsonObject obj;
+            try { obj = JsonNode.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false)) as JsonObject; }
+            catch (System.Text.Json.JsonException) { obj = null; }
+            if (obj == null) return "Model unverified. The endpoint returned a web page or malformed JSON. Check the API root.";
+            if (single) return !string.IsNullOrEmpty(BlockStr(obj, "id")) ? null : "Invalid model response. Check the provider.";
+            if (obj["data"] is not JsonArray list || list.Count == 0)
+                return "Model unverified. The model list is missing or empty.";
+            foreach (var item in list)
+            {
+                string id = BlockStr(item, "id");
+                if (string.IsNullOrEmpty(id) || (model != null && id != model)) continue;
+                if (item["supported_parameters"] is JsonArray parameters && parameters.Count > 0)
+                {
+                    foreach (var parameter in parameters)
+                        if (parameter?.ToString() == "tools") return null;
+                    return "This model does not advertise tool calling. Select a model with tools support.";
+                }
+                return null;
+            }
+            if (model != null && new Uri(root).Host == "openrouter.ai" && !model.Contains('/'))
+                return "Use an OpenRouter model ID with its provider prefix, for example openai/" + model + ".";
+            return "Selected model not listed. Check its exact ID, provider and access. Some servers omit aliases.";
+        }
+
+        // Only retry an explicit transient rejection, before consuming any successful response.
+        internal static async Task<bool> RetryBusyAsync(HttpResponseMessage response, string message, CancellationToken token)
+        {
+            if ((int)response.StatusCode is not (429 or 503 or 529)) return false;
+            if (Regex.IsMatch(message ?? "", "insufficient.quota|billing|credit|balance|daily.limit", RegexOptions.IgnoreCase)) return false;
+            var retry = response.Headers.RetryAfter;
+            var wait = retry?.Delta ?? (retry?.Date - DateTimeOffset.UtcNow) ?? TimeSpan.FromSeconds(1);
+            if (wait > TimeSpan.FromSeconds(5)) return false;
+            await Task.Delay(wait < TimeSpan.Zero ? TimeSpan.Zero : wait, token).ConfigureAwait(false);
+            return true;
         }
 
         /// <summary>
@@ -134,6 +218,7 @@ namespace AutoGAD
     {
         // No overall timeout: a streamed reply may run for as long as it keeps coming. What gets cut is silence.
         private static readonly HttpClient Http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        public int RetryCount { get; private set; }
         private readonly TimeSpan _requestTimeout;
         private static readonly string ProductName = typeof(LlmClient).Assembly.GetName().Name;
         private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
@@ -164,11 +249,14 @@ namespace AutoGAD
 
         public async Task<JsonObject> CreateMessageAsync(JsonArray system, JsonArray messages, JsonArray tools, CancellationToken cancellationToken = default)
         {
+            RetryCount = 0;
             string url = Config.NormalizeBaseUrl(_cfg.OpenAiBaseUrl) + "/chat/completions";
             using var deadline = new CancellationTokenSource(_requestTimeout);
             using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            bool retriedBusy = false, switchedTokens = false;
             for (int attempt = 0; ; attempt++)
             {
+                RetryCount = attempt;
                 bool stream = _stream;
                 var body = BuildBody(system, messages, tools, stream);
                 using (var req = new HttpRequestMessage(HttpMethod.Post, url))
@@ -200,7 +288,12 @@ namespace AutoGAD
 
                             string msg = ErrorMessage(await resp.Content.ReadAsStringAsync(idle.Token).ConfigureAwait(false));
                             // Compatible servers differ in which parameters they accept; adapt and retry once each.
-                            if (status == 400 && attempt < 4 && Adapt(msg, stream)) continue;
+                            if (status == 400 && attempt < 4 && Adapt(msg, stream, ref switchedTokens)) continue;
+                            if (!retriedBusy && await LlmClient.RetryBusyAsync(resp, msg, request.Token).ConfigureAwait(false))
+                            {
+                                retriedBusy = true;
+                                continue;
+                            }
                             throw new LlmApiException(_api, status, msg);
                         }
                     }
@@ -213,7 +306,7 @@ namespace AutoGAD
         }
 
         /// <summary>A 400 that names a parameter this server does not take: stop sending it. True = worth another try.</summary>
-        private bool Adapt(string msg, bool streamed)
+        private bool Adapt(string msg, bool streamed, ref bool switchedTokens)
         {
             bool Has(string word) => msg.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0;
             if (streamed && Regex.IsMatch(msg, @"\bstream", RegexOptions.IgnoreCase)) { _stream = false; return true; }
@@ -221,7 +314,7 @@ namespace AutoGAD
             if (_promptCacheKey && Has("prompt_cache_key")) { _promptCacheKey = false; return true; }
             // "reasoning_effort is not supported" (OpenAI style), "does not support thinking" (Ollama)
             if (!_noReasoning && (Has("reasoning") || Has("thinking"))) { _noReasoning = true; return true; }
-            if (Has("max_tokens") || Has("max_completion_tokens")) { _useMaxTokens = !_useMaxTokens; return true; }
+            if (!switchedTokens && (Has("max_tokens") || Has("max_completion_tokens"))) { switchedTokens = true; _useMaxTokens = !_useMaxTokens; return true; }
             return false;
         }
 
@@ -661,8 +754,9 @@ namespace AutoGAD
 
         private static JsonObject Translate(JsonObject resp)
         {
-            var choice = (resp["choices"] as JsonArray)?[0] as JsonObject;
-            var msg = choice?["message"] as JsonObject;
+            if (resp["choices"] is not JsonArray { Count: > 0 } choices ||
+                choices[0] is not JsonObject choice || choice["message"] is not JsonObject msg)
+                throw new LlmApiException("OpenAI-compatible", 200, "Missing chat completion message. Check the API root and model.", notApi: true);
             var content = new JsonArray();
 
             string text = null;

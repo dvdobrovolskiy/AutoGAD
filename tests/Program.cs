@@ -21,10 +21,94 @@ Check(LlmErrors.Describe(cfg, new LlmApiException("API",400,"file must have a fi
 Check(ToolErrors.IsFailure("Command had problems: x") && ToolErrors.IsFailure("Error: failed") && ToolErrors.IsFailure("created 2; errors: invalid circle") && ToolErrors.IsFailure("Created 2\nErrors (1): invalid circle") && !ToolErrors.IsFailure("User declined."), "tool failures and partial results classified");
 Check(CommandPolicy.Problem("(while T (command))") != null && CommandPolicy.Problem("_.REGEN\n_.SCRIPT\nfile.scr") != null && CommandPolicy.Problem("_.ZOOM\n_E") == null, "reject scripts while preserving ordinary commands");
 
+Check(CommandPolicy.Normalize(" _.PLINE\r\n1,1\r\n2,2\r\n\r\n") == "_.PLINE\n1,1\n2,2\n\n", "CRLF is one Enter and blank options survive");
+Check(CommandPolicy.Problem("_.CLOSE") != null && CommandPolicy.Problem("_.PLINE\n1,2\n2,3\n_Close") == null &&
+      CommandPolicy.Problem("_.REGEN\n_QUIT") != null && CommandPolicy.Problem("_.REGEN\n_CLOSE") != null &&
+      CommandPolicy.Problem("_.-LAYER\n_New\nNotes\n\n") == null, "guard drawing lifecycle and preserve keyword options");
+Check(CommandPolicy.Family("_.ZOOM\n_E") == "view" && CommandPolicy.Family("private-file-name") == "other", "command group excludes free text");
+var diagnosticTurn = new Telemetry.Turn { EndpointKind = "custom", Phase = "provider", FailedApiMs = 321,
+    Retries = 1, Issue = "route_or_model", Error = "HTTP404" };
+diagnosticTurn.Tool("run_command", 10, 4, false, true, 0, 0, CommandPolicy.Family("_.ZOOM\nprivate-name"), "stalled");
+var diagnostics = diagnosticTurn.Payload();
+Check((string)diagnostics["endpoint_kind"] == "custom" && (long)diagnostics["failed_api_ms"] == 321 &&
+    (int)diagnostics["retries"] == 1 && (string)diagnostics["tools"][0]["command_family"] == "view" &&
+    (string)diagnostics["tools"][0]["issue"] == "stalled" && !diagnostics.ToJsonString().Contains("private-name"),
+    "telemetry carries timing and command diagnostics without arguments");
+Check(CommandPolicy.Failure(false,false,false,false,false,false) == "unconfirmed" &&
+      CommandPolicy.Failure(false,false,false,true,true,true) == "failed" &&
+      CommandPolicy.Failure(false,false,false,false,false,true) == null, "unobserved completion is ambiguous");
+Check(LlmClient.EndpointProblem("https://api.openai.com") != null &&
+      LlmClient.EndpointProblem("https://openrouter.ai/api/v1") == null &&
+      LlmClient.EndpointProblem("https://example.com/v1?key=private") != null, "validate provider roots without exposing credentials");
+
+static HttpListener Listen(out int port)
+{
+    // An ephemeral TCP port can be reserved by HTTP.sys even when the TCP check succeeds.
+    for (int attempt = 0; ; attempt++)
+    {
+        using var socket = new TcpListener(IPAddress.Loopback,0);
+        socket.Start(); port=((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
+        var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        try { listener.Start(); return listener; }
+        catch (HttpListenerException) when (attempt < 5) { listener.Close(); }
+    }
+}
+
+async Task ProviderChecks()
+{
+    using var listener = Listen(out int port);
+    string root = $"http://127.0.0.1:{port}/v1";
+    var local = new Config { Provider = Config.ProviderOpenAi, OpenAiBaseUrl = root, OpenAiModel = "listed", OpenAiKey = "test-key" };
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+    async Task Reply(string method, int status, string body, string retry = null)
+    {
+        var ctx = await listener.GetContextAsync().WaitAsync(timeout.Token);
+        if (ctx.Request.HttpMethod != method || ctx.Request.RawUrl != (method=="GET" ? "/v1/models" : "/v1/chat/completions"))
+            throw new Exception("Wrong probe endpoint");
+        ctx.Response.StatusCode = status;
+        if (retry != null) ctx.Response.Headers["Retry-After"] = retry;
+        ctx.Response.ContentType = "application/json";
+        ctx.Response.Close(Encoding.UTF8.GetBytes(body),false);
+    }
+    async Task<string> Probe(string json, string model, int status=200)
+    {
+        var response = Reply("GET",status,json);
+        var error = await LlmClient.ValidateKeyAsync(local.Provider, local.ApiKey, root, model).WaitAsync(timeout.Token);
+        await response;
+        return error;
+    }
+    const string models = "{\"data\":[{\"id\":\"listed\"}]}";
+    Check(await Probe(models,"listed") == null, "exact model listed");
+    Check((await Probe(models,"missing")).Contains("not listed"), "unknown model warning");
+    Check((await Probe("<html>login</html>","listed")).Contains("malformed"), "HTML success is unverified");
+    Check((await Probe("{\"data\":[{\"id\":\"listed\",\"supported_parameters\":[\"temperature\"]}]}","listed")).Contains("tool calling"), "missing tools support");
+    Check((await Probe("","listed",403)).Contains("403"), "model lookup denied");
+    Check((await Probe("","listed",404)).Contains("unverified"), "optional model listing unavailable");
+    var client = new OpenAiClient(local);
+    Task<JsonObject> Send() => client.CreateMessageAsync(new JsonArray(),new JsonArray(),new JsonArray(),timeout.Token);
+    var pending = Send();
+    await Reply("POST",429,"{}", "0");
+    await Reply("POST",200,"{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}");
+    await pending;
+    Check(client.RetryCount==1,"one rate limit retry followed by success");
+    pending = Send();
+    await Reply("POST",200,"{\"choices\":[]}");
+    try { await pending; throw new Exception("expected invalid completion"); }
+    catch(LlmApiException ex) { Check(ex.NotApi && client.RetryCount==0, "empty success payload is not a completed turn"); }
+    foreach (var test in new[] { (401,"{}", "0",0), (429,"{\"error\":{\"message\":\"insufficient_quota\"}}","0",0),
+        (503,"{}","60",0), (503,"{}","0",1), (400,"{\"error\":{\"message\":\"unsupported max_tokens\"}}","0",1) })
+    {
+        pending=Send();
+        for(int i=0;i<=test.Item4;i++) await Reply("POST",test.Item1,test.Item2,test.Item3);
+        try { await pending; throw new Exception("expected rejection"); }
+        catch(LlmApiException ex) { Check(ex.Status == test.Item1 && client.RetryCount==test.Item4, $"bounded retries for {test.Item1} with delay {test.Item3}"); }
+    }
+}
+await ProviderChecks();
 async Task Exercise(bool cancel, bool stream)
 {
-    var socket = new TcpListener(IPAddress.Loopback,0); socket.Start(); int port=((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
-    using var listener = new HttpListener(); listener.Prefixes.Add($"http://127.0.0.1:{port}/"); listener.Start();
+    using var listener = Listen(out int port);
     cfg.OpenAiBaseUrl=$"http://127.0.0.1:{port}/v1";
     var ctor=typeof(OpenAiClient).GetConstructor(BindingFlags.Instance|BindingFlags.NonPublic,null,new[]{typeof(Config),typeof(TimeSpan)},null)!;
     var client=(OpenAiClient)ctor.Invoke(new object[]{cfg,TimeSpan.FromMilliseconds(cancel ? 5000 : 350)});
@@ -91,6 +175,39 @@ stepStop.Cancel();
 try { await stopped; } catch (TimeoutException) { }
 deferredStep();
 Check(stopped.IsFaulted && committed == 1, "stopped visual step cannot execute from a late UI message");
+
+// Hold the playback and the tool cleanup independently, without a timing race.
+var playback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var peers = new McpActivity(() => { }) { Drawing = new object() };
+var left = peers.Run("left", "1", "A", null, "draw", async () =>
+{
+    await VisualSteps.Run(1, 0, post => post(), () => true, i => Task.CompletedTask,
+        default, _ => peers.TryOverlapFrame(playback.Task));
+    ready.SetResult();
+    await cleanup.Task;
+    return "created";
+}, default);
+var right = peers.Run("right", "1", "B", null, "modify", () => Task.FromResult("changed"), default);
+peers.Pump();
+await ready.Task.WaitAsync(TimeSpan.FromSeconds(2));
+peers.Pump();
+Check(!right.IsCompleted && peers.ActiveBadge.Agent.StartsWith("A"), "playback cannot release a running tool");
+cleanup.SetResult();
+using (var expiry = new CancellationTokenSource(2000))
+    while (!right.IsCompleted) { peers.Pump(); await Task.Delay(1, expiry.Token); }
+Check(await right == "changed" && !left.IsCompleted && !peers.Busy, "another agent works during playback while the first reply stays paced");
+playback.SetResult();
+Check(await left == "created", "frame completion returns the original result");
+var solo = peers.Run("left", "2", "A", null, "draw",
+    () => Task.FromResult(peers.TryOverlapFrame(Task.CompletedTask).ToString()), default);
+var same = peers.Run("left", "3", "A", null, "draw", () => Task.FromResult("ok"), default);
+peers.Pump();
+Check(await solo == "False", "same-session pipelining keeps the full frame");
+peers.Pump(); await same;
+await VisualSteps.Run(2, 0, post => post(), () => true, i => Task.CompletedTask, default,
+    _ => throw new Exception("multi-step calls must retain ownership"));
 
 var presence = new McpActivity(() => throw new Exception("connection must not dispatch a tool"));
 var sessions = new McpSessions(presence);

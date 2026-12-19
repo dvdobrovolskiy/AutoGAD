@@ -376,6 +376,7 @@ namespace AutoGAD
 
             var m = new TurnMetrics();
             m.T.Model = Cfg.Model; m.T.Effort = Cfg.Effort; m.T.Provider = Cfg.Provider;
+            m.T.EndpointKind = LlmClient.EndpointKind(Cfg);
             m.T.DocObjects = CountEntities(doc);
             m.T.PromptChars = (userText ?? "").Length;
             if (images != null)
@@ -386,10 +387,13 @@ namespace AutoGAD
             try
             {
                 await RunAsync(s, doc, m, output, status, cancellationToken);
+                if (m.T.Error == "ToolFailure")
+                    m.T.ToolOutcome = m.StopReason == "end_turn" && m.T.FinalText ? "completed" : "unresolved";
             }
             catch (Exception ex)
             {
                 m.T.Error = ex is LlmApiException api ? "HTTP" + api.Status : ex.GetType().Name;
+                m.T.Issue = LlmClient.Category(ex);
                 throw;
             }
             finally
@@ -464,23 +468,28 @@ namespace AutoGAD
                 status?.Invoke("Thinking…");
                 LlmClient.RepairHistory(s.History);   // a turn that broke off mid-tool must not poison every later request
                 JsonObject resp;
+                m.T.Phase = "provider";
                 Telemetry.MarkInflight(m.T.Payload());
                 var apiClock = System.Diagnostics.Stopwatch.StartNew();
                 try { resp = await _client.CreateMessageAsync(s.System, s.History, _tools, cancellationToken); }
                 catch
                 {
+                    m.T.FailedApiMs = apiClock.ElapsedMilliseconds;
                     // Before any tool ran the last entry is the question itself: drop it so a retry does not ask twice.
                     // Later it is the tool results, and those stay - without them the tool calls just made would be
                     // left unanswered, which both APIs reject from then on.
                     if (guard == 0 && s.History.Count > 0) s.History.RemoveAt(s.History.Count - 1);
                     throw;
                 }
+                finally { m.T.Retries += _client.RetryCount; }
+                m.T.Phase = "response";
                 m.Api(resp, apiClock.ElapsedMilliseconds);
 
                 var content = resp["content"] as JsonArray ?? new JsonArray();
                 string stop = null;
                 try { stop = resp["stop_reason"]?.GetValue<string>(); } catch { }
                 m.StopReason = stop;
+                m.T.FinalText = false;
 
                 // preserve the assistant turn verbatim (thinking + tool_use blocks) for the next request
                 s.History.Add(new JsonObject { ["role"] = "assistant", ["content"] = content.DeepClone() });
@@ -496,6 +505,7 @@ namespace AutoGAD
                     {
                         string t = null;
                         try { t = block["text"]?.GetValue<string>(); } catch { }
+                        if (!string.IsNullOrWhiteSpace(t)) m.T.FinalText = true;
                         if (!string.IsNullOrEmpty(t)) output(t);
                     }
                     else if (type == "fallback")
@@ -516,18 +526,21 @@ namespace AutoGAD
                         m.ToolCalls++;
 
                         // If this tool takes AutoCAD down, the marker is reported as a crashed turn at the next start.
+                        m.T.Phase = "tool";
+                        string family = tname == "run_command" ? CommandPolicy.Family(tinput["command"]?.ToString()) : null;
                         var inflight = m.T.Payload();
                         inflight["crashed_in"] = tname;
+                        if (family != null) inflight["command_family"] = family;
                         Telemetry.MarkInflight(inflight);
                         Approval.LastDecision = null;
                         var toolClock = System.Diagnostics.Stopwatch.StartNew();
                         double wait0 = Telemetry.UserWaitMs, cpu0 = Telemetry.CpuMs();
                         long mem0 = Telemetry.ProcMb();
 
-                        string result; string diagnostic = null; bool err = false;
+                        string result; string diagnostic = null, issue = null; bool err = false;
                         try
                         {
-                            result = await AgentTools.ExecuteAsync(tname, tinput, doc, s.UserMemory, s.DrawingMemory);
+                            result = await AgentTools.ExecuteAsync(tname, tinput, doc, s.UserMemory, s.DrawingMemory, code => issue = code);
                             if (result != null && result.Length > MaxToolResultChars)
                                 result = result.Substring(0, MaxToolResultChars) +
                                          "\n…[truncated: result too large; ask for a narrower query]";
@@ -537,12 +550,14 @@ namespace AutoGAD
                         err |= ToolErrors.IsFailure(result);
                         if (err)
                         {
-                            m.T.Error ??= "ToolFailure: " + tname;
+                            m.T.Error ??= "ToolFailure";
+                            issue ??= diagnostic == null ? "tool_result" : "exception";
                             output("\n\n" + ToolErrors.Describe(tname, LlmErrors.Redact(Cfg, diagnostic ?? result)) + "\n\n");
                         }
                         long mem1 = Telemetry.ProcMb();
                         m.T.Tool(tname, toolClock.ElapsedMilliseconds - (Telemetry.UserWaitMs - wait0), Telemetry.CpuMs() - cpu0,
-                                 !err, Approval.LastDecision, mem1 - mem0, mem1);
+                                 !err, Approval.LastDecision, mem1 - mem0, mem1, family, issue);
+                        m.T.Phase = "response";
 
                         // The tool is back. If AutoCAD goes away from here on, it was not this tool that took it down.
                         var waiting = m.T.Payload();

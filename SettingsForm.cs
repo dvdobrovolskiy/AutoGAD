@@ -122,7 +122,7 @@ namespace AutoGAD
             _showKey.CheckedChanged += (s, e) => _key.UseSystemPasswordChar = !_showKey.Checked;
             _testKey = Btn("Test", 444, 62, y, Color.FromArgb(60, 60, 63));
             _testKey.Click += OnTestKey;
-            new ToolTip { AutoPopDelay = 30000 }.SetToolTip(_testKey, "Check the key (the one typed here, or the stored one) against the API - costs no tokens");
+            new ToolTip { AutoPopDelay = 30000 }.SetToolTip(_testKey, "Check provider, API root and advertised model support without generating a response");
             y += 26;
             _keyStatus = new Label { Location = new Point(150, y), Size = new Size(356, 18), ForeColor = Color.Silver };
             y += 20;
@@ -332,36 +332,36 @@ namespace AutoGAD
             return (OpenAiSelected ? _cfg.OpenAiKey : _cfg.AnthropicKey) ?? "";
         }
 
+        private bool ConfirmDestination(string root, string typed)
+        {
+            if (typed.Length > 0 || root == Config.NormalizeBaseUrl(_cfg.OpenAiBaseUrl) || string.IsNullOrEmpty(_cfg.OpenAiKey)) return true;
+            return MessageBox.Show(this, "Send the stored API key to the changed endpoint?\\r\\n" + root,
+                "API settings", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
         private async void OnTestKey(object sender, EventArgs e)
         {
             string key = EffectiveKey();
-            string baseUrl = Config.NormalizeBaseUrl(_baseUrl.Text);
+            string root = Config.NormalizeBaseUrl(_baseUrl.Text);
             if (key.Length == 0) { Msg("Enter a key first.", false); return; }
-            if (OpenAiSelected && !baseUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            {
-                Msg("Enter the base URL of the API first, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.", false);
-                return;
-            }
-            _testKey.Enabled = _ok.Enabled = false;
-            Msg("Checking the key with " + (OpenAiSelected ? baseUrl : "api.anthropic.com") + "…", true);
-            string error = await Validate(SelectedProvider, key, baseUrl);
-            _testKey.Enabled = _ok.Enabled = true;
-            Msg(error == null ? "✔ API key accepted." : "✖ " + error, error == null);
+            if (OpenAiSelected && LlmClient.EndpointProblem(root) is string issue) { Msg(issue, false); return; }
+            if (OpenAiSelected && !ConfirmDestination(root, Config.CleanKey(_key.Text))) return;
+            string model = _model.Text.Trim();
+            if (model.Length == 0) model = OpenAiSelected ? Config.DefaultOpenAiModel : Config.DefaultModel;
+            string error = await Validate(SelectedProvider, key, root, model);
+            if (!IsDisposed && error != null) MessageBox.Show(this, error, "Model check", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
-        private static async System.Threading.Tasks.Task<string> Validate(string provider, string key, string baseUrl)
+        private async System.Threading.Tasks.Task<string> Validate(string provider, string key, string root, string model)
         {
-            string problem = Config.KeyProblem(key);   // the request could not even be sent with it
-            if (problem != null) return LlmErrors.Plain(problem);
+            Enabled = false;
+            Msg("Checking the provider and model…", true);
             string error;
-            try { error = await LlmClient.ValidateKeyAsync(provider, key, baseUrl); }
-            catch (Exception ex) { error = "Could not reach the API: " + ex.Message; }
-            if (error != null)
-            {
-                // a key that visibly belongs to another service (the 401 text already says so)
-                string mismatch = LlmErrors.Plain(LlmErrors.KeyMismatch(provider, key, baseUrl));
-                if (mismatch != null && !error.Contains(mismatch)) error += "\r\n" + mismatch;
-            }
+            try { error = await LlmClient.ValidateKeyAsync(provider, key, root, model); }
+            catch (OperationCanceledException) { error = "Model lookup timed out. Check the API root and network."; }
+            catch (Exception ex) { error = "Model lookup failed (" + ex.GetType().Name + "). Check the API root and network."; }
+            finally { if (!IsDisposed) Enabled = true; }
+            if (!IsDisposed) Msg(error ?? "Model listed. Generation access and credit still depend on the provider.", error == null);
             return error;
         }
 
@@ -437,10 +437,9 @@ namespace AutoGAD
             if (string.IsNullOrWhiteSpace(_openAiModel)) _openAiModel = Config.DefaultOpenAiModel;
 
             string baseUrl = Config.NormalizeBaseUrl(_baseUrl.Text);
-            if (openai && !baseUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            if (openai && LlmClient.EndpointProblem(baseUrl) is string issue)
             {
-                MessageBox.Show(this, "Enter the base URL of the API, e.g. https://api.openai.com/v1 or https://openrouter.ai/api/v1.",
-                    "AutoGAD", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, issue, "API settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             if (baseUrl.Length == 0) baseUrl = Config.DefaultOpenAiBaseUrl;
@@ -448,10 +447,9 @@ namespace AutoGAD
             // A custom base URL plus a key that is not Anthropic's: the user means the OpenAI-compatible server.
             if (!openai && Config.IsCustomBaseUrl(baseUrl) && _anthropicKey.Length > 0 && !Config.LooksLikeAnthropicKey(_anthropicKey))
             {
-                _openAiKey = _anthropicKey; _anthropicKey = "";
-                openai = true;
-                MessageBox.Show(this, "Switched the provider to OpenAI-compatible: a base URL is set and the key is not an Anthropic key.",
-                    "AutoGAD", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "This looks like an OpenAI-compatible configuration. Select that provider and enter its key and model.",
+                    "API settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
             string provider = openai ? Config.ProviderOpenAi : Config.ProviderAnthropic;
 
@@ -462,15 +460,16 @@ namespace AutoGAD
 
             // the key that will be used right away: check it before saving
             string activeTyped = openai ? _openAiKey : _anthropicKey;
-            if (activeTyped.Length > 0)
+            string activeKey = activeTyped.Length > 0 ? activeTyped : (openai ? _cfg.OpenAiKey : _cfg.AnthropicKey);
+            bool changed = activeTyped.Length > 0 || provider != _cfg.Provider || model != _cfg.Model
+                           || (openai && baseUrl != Config.NormalizeBaseUrl(_cfg.OpenAiBaseUrl));
+            if (changed && !string.IsNullOrEmpty(activeKey))
             {
-                _ok.Enabled = _cancel.Enabled = _testKey.Enabled = false;
-                Msg("Checking the key…", true);
-                string error = await Validate(provider, activeTyped, baseUrl);
-                _ok.Enabled = _cancel.Enabled = _testKey.Enabled = true;
-                Msg(error == null ? "✔ API key accepted." : "✖ " + error, error == null);
-                if (error != null && MessageBox.Show(this, error + "\r\n\r\nSave it anyway?", "AutoGAD",
-                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                if (openai && !ConfirmDestination(baseUrl, activeTyped)) return;
+                string error = await Validate(provider, activeKey, baseUrl, model);
+                if (IsDisposed) return;
+                if (error != null && MessageBox.Show(this, error + "\r\n\r\nSave these unverified settings anyway?", "API settings",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                     return;
             }
 

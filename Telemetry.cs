@@ -369,6 +369,10 @@ namespace AutoGAD
             private readonly List<long> _apiMs = new List<long>();
 
             public string Model, Effort, Provider, ServedBy, StopReason, Error;
+            public string EndpointKind, Phase, Issue, ToolOutcome;
+            public bool FinalText;
+            public int Retries;
+            public long? FailedApiMs;
             public int DocObjects, PromptChars, ResponseChars, Images, Pdfs, Docs;
             public bool Fallback;
             public long InputTokens, OutputTokens, CacheRead, CacheCreate;
@@ -382,7 +386,8 @@ namespace AutoGAD
 
             /// <param name="uiMs">Time the tool held the UI thread, user waits already subtracted.</param>
             /// <param name="confirmed">Write tools: did the user approve; null for read tools.</param>
-            public void Tool(string name, double uiMs, double cpuMs, bool ok, bool? confirmed, long memDeltaMb, long memPeakMb)
+            public void Tool(string name, double uiMs, double cpuMs, bool ok, bool? confirmed, long memDeltaMb, long memPeakMb,
+                             string commandFamily = null, string issue = null)
             {
                 var t = new JsonObject
                 {
@@ -390,6 +395,8 @@ namespace AutoGAD
                     ["mem_delta_mb"] = memDeltaMb, ["mem_peak_mb"] = memPeakMb
                 };
                 t["confirmed"] = confirmed == null ? null : JsonValue.Create(confirmed.Value);
+                if (commandFamily != null) t["command_family"] = commandFamily;
+                if (issue != null) t["issue"] = issue;
                 _tools.Add(t);
             }
 
@@ -406,6 +413,8 @@ namespace AutoGAD
                 return new JsonObject
                 {
                     ["model"] = Model, ["effort"] = Effort, ["served_by"] = ServedBy, ["provider"] = Provider,
+                    ["endpoint_kind"] = EndpointKind, ["phase"] = Phase, ["issue"] = Issue,
+                    ["tool_outcome"] = ToolOutcome, ["retries"] = Retries, ["failed_api_ms"] = FailedApiMs,
                     ["cost_usd"] = CostUsd == null ? null : JsonValue.Create(CostUsd.Value),
                     ["doc_objects"] = DocObjects, ["prompt_chars"] = PromptChars, ["response_chars"] = ResponseChars,
                     ["attachments"] = new JsonObject { ["images"] = Images, ["pdfs"] = Pdfs, ["docs"] = Docs },

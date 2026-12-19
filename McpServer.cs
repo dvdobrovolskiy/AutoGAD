@@ -72,7 +72,8 @@ namespace AutoGAD
         {
             var stop = _cts?.Token ?? new CancellationToken(canceled: true);
             return VisualSteps.Run(count, delay, action => _ui.BeginInvoke(action),
-                () => VisualEditing && ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument), step, stop);
+                () => VisualEditing && ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument),
+                step, stop, Activity.TryOverlapFrame);
         }
         internal static DrawingProgress Progress(Document doc) =>
             Running && Activity.ActiveBadge is { } badge && Activity.Drawing == Identity(doc)

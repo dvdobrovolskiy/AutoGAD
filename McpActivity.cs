@@ -74,6 +74,7 @@ namespace AutoGAD
             public object Drawing;
             public Badge Badge;
             public McpDispatch Dispatch;
+            public Task Frame;
             public Slot Slot;
             public bool Cancelled;
             public long Since = Environment.TickCount64;
@@ -87,6 +88,25 @@ namespace AutoGAD
         public McpActivity(Action wake) { _wake = wake; }
 
         public bool Busy { get { lock (_calls) return _calls.Count != 0; } }
+        // A single-object operation has committed. Pace its reply, but allow a
+        // different session's next visual operation to use the UI during playback.
+        // The dispatch still owns the queue through all tool cleanup and reporting.
+        public bool TryOverlapFrame(Task frame)
+        {
+            lock (_calls)
+            {
+                if (_calls.Count < 2) return false;
+                var head = _calls[0];
+                var next = _calls[1];
+                if (head.Dispatch.Pending || head.Frame != null || head.Session == null ||
+                    !next.Dispatch.Pending || next.Session == null || next.Session == head.Session ||
+                    next.Drawing == null || next.Drawing != head.Drawing ||
+                    next.Tool is not ("draw" or "modify" or "query_entities" or "get_selection"))
+                    return false;
+                head.Frame = frame;
+                return true;
+            }
+        }
         public Badge ActiveBadge
         {
             get
@@ -259,6 +279,7 @@ namespace AutoGAD
                     more = _calls.Count != 0;
                 }
                 if (more) _wake();
+                if (call.Frame != null) await call.Frame.ConfigureAwait(false);
             }
         }
 

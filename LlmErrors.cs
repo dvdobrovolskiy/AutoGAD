@@ -143,10 +143,15 @@ namespace AutoGAD
             string d = api.Detail.Trim(), low = d.ToLowerInvariant();
             bool html = low.StartsWith("<", StringComparison.Ordinal) || low.Contains("<html") || low.Contains("<!doctype");
 
+            if (LlmClient.Category(api) == "tools_unsupported")
+                return "This model or route rejected tool calling. Open **Settings**, choose a model with tools support and press **Test**.";
+            if (st == 200 && !api.NotApi && low.Contains("stream"))
+                return "The provider closed its stream without an answer. Verify the model in **Settings** and check your proxy's streaming support.";
+
             // -- the address is not an API at all
             if (api.NotApi || ((st == 404 || st == 405) && (html || d.Length == 0 || low.Contains("page not found") || low.Contains("invalid url"))))
             {
-                if (!openai) return null;
+                if (!openai) return "The response did not contain a valid Messages API answer. Check proxy settings and test the Anthropic model in **Settings**.";
                 string tip = baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) || host.EndsWith("googleapis.com", StringComparison.Ordinal)
                     ? "" : " Most services need the address to end with `/v1`.";
                 return "The base URL `" + baseUrl + "` is not an OpenAI-compatible API: it answered with " +

@@ -2,6 +2,19 @@
 
 Work on a drawing the way you work on a codebase with an AI agent. Open your project folder in the Codex desktop app, Claude Code in Claude Desktop, or a terminal agent. Connect it to AutoCAD through AutoGAD’s local MCP server. The agent can then read your project files, inspect the live DWG, make changes you approve, and check its work in the drawing.
 
+## Eight agents draw a villa in AutoCAD
+
+<a href="https://github.com/dvdobrovolskiy/AutoGAD/releases/download/v1.0.32/AutoGAD-Lebanon-02-8-agents.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/lebanon-02-still.webp">
+    <img src="docs/demo/lebanon-02.webp" width="960" alt="Eight colored agent pointers draw the Lebanon 02 villa floor plan, add furniture and plant the garden in AutoCAD.">
+  </picture>
+</a>
+
+Each colored pointer follows one of eight scripted MCP sessions editing the same DWG in real time. [Download the 37-second video (MP4, 1080p, 60 fps)](https://github.com/dvdobrovolskiy/AutoGAD/releases/download/v1.0.32/AutoGAD-Lebanon-02-8-agents.mp4)
+
+## Try it with your agent
+
 Once you’ve connected your agent, you can start in an empty project folder with a request like this.
 
 > Use AutoGAD. Check that you can see AutoCAD, then draw a lighting plan for a two-bedroom flat. Save it here as a new DWG.

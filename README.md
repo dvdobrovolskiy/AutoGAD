@@ -11,7 +11,7 @@ Work on a drawing the way you work on a codebase with an AI agent. Open your pro
   </picture>
 </a>
 
-Each colored pointer follows one of eight scripted MCP sessions editing the same DWG in real time. [Download the 37-second video (MP4, 1080p, 60 fps)](https://github.com/dvdobrovolskiy/AutoGAD/releases/download/v1.0.32/AutoGAD-Lebanon-02-8-agents.mp4)
+[Download the 37-second video (MP4, 1080p, 60 fps)](https://github.com/dvdobrovolskiy/AutoGAD/releases/download/v1.0.32/AutoGAD-Lebanon-02-8-agents.mp4)
 
 ## Try it with your agent
 

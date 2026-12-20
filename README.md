@@ -1,7 +1,7 @@
 # AutoGAD — Use your AI agent to design in AutoCAD
 
 1. Install extension
-2. Prompt - connect to autocad with autogad`s local mcp server
+2. Use any ai agent, claude, codex, deepseek, whatever. Prompt - connect to autocad with autogad`s local mcp server
 3. You good, agent will draw for you
 
 ## Eight agents draw a villa in AutoCAD

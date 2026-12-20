@@ -1,6 +1,8 @@
 # AutoGAD — Use your AI agent to design in AutoCAD
 
-Work on a drawing the way you work on a codebase with an AI agent. Open your project folder in the Codex desktop app, Claude Code in Claude Desktop, or a terminal agent. Connect it to AutoCAD through AutoGAD’s local MCP server. The agent can then read your project files, inspect the live DWG, make changes you approve, and check its work in the drawing.
+1. Install extension
+2. Prompt - connect to autocad with autogad`s local mcp server
+3. You good, agent will draw for you
 
 ## Eight agents draw a villa in AutoCAD
 
